@@ -68,7 +68,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Camera RAW Debug v0.8
+ * Camera RAW Debug v0.9
  * Tujuan: menangkap RAW_SENSOR (.DNG) dari lensa ultrawide OnePlus 8 + log diagnosis
  * untuk membedakan glitch garis vertikal akibat hardware vs buffer/stride.
  */
@@ -76,7 +76,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.8"
+        const val APP_VERSION = "v0.9"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
