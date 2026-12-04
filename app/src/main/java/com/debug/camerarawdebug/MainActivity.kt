@@ -68,7 +68,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Camera RAW Debug v0.9
+ * Camera RAW Debug v0.10
  * Tujuan: menangkap RAW_SENSOR (.DNG) dari lensa ultrawide OnePlus 8 + log diagnosis
  * untuk membedakan glitch garis vertikal akibat hardware vs buffer/stride.
  */
@@ -76,7 +76,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.9"
+        const val APP_VERSION = "v0.10"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -460,6 +460,13 @@ class MainActivity : Activity() {
                     "${fmtName(f)}(${sz?.size ?: 0}${if (mx != null) " maks ${mx.width}x${mx.height}" else ""})"
                 })
             }
+            if (fm != null) {
+                sb.append("\n  ukuran high-res (di luar daftar normal): " + fm.outputFormats.joinToString { f ->
+                    val hs = fm.getHighResolutionOutputSizes(f)
+                    val mx = hs?.maxByOrNull { it.width.toLong() * it.height }
+                    "${fmtName(f)}(${hs?.size ?: 0}${if (mx != null) " maks ${mx.width}x${mx.height}" else ""})"
+                })
+            }
             log(sb.toString())
         } catch (t: Throwable) {
             logE("dumpCharacteristics($tag)", t)
@@ -519,8 +526,8 @@ class MainActivity : Activity() {
         selectedIndex = uw
         if (candidates.isNotEmpty()) {
             val c = candidates[uw]
-            log("Ultrawide terpilih otomatis: ${c.label} (eq~${f1(c.eqFocal)}mm)")
-            if (!c.hasRaw) log("PERINGATAN: kamera ini TIDAK mengiklankan RAW_SENSOR. Kemungkinan OnePlus tidak membuka RAW untuk ultrawide lewat Camera2.")
+            log("Kamera terlebar terpilih otomatis: ${c.label} (eq~${f1(c.eqFocal)}mm)")
+            if (!c.hasRaw) log("PERINGATAN: kamera ini TIDAK mengiklankan RAW_SENSOR (umum pada Sony Xperia dan sebagian perangkat lain). Gunakan YUV/JPEG.")
         } else {
             log("ERROR: tidak ada kamera belakang ditemukan")
         }
@@ -604,8 +611,7 @@ class MainActivity : Activity() {
         val device = cameraDevice ?: return
         try {
             val fmt = selectedFormat
-            val fsizes = cand.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?.getOutputSizes(fmt)?.toList() ?: emptyList()
+            val fsizes = sizesFor(cand.chars, fmt)
             val rawSize = chooseStillSize(fsizes)
             if (rawSize == null) {
                 log("ERROR: ${cand.label} tidak punya ukuran untuk format ${fmtName(fmt)}. Ganti format/kamera.")
@@ -646,6 +652,11 @@ class MainActivity : Activity() {
                 SessionConfiguration.SESSION_REGULAR, outputs, executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
+                        if (cameraDevice !== device) { // kamera sudah ditutup/diganti saat sesi ini siap
+                            log("Sesi usang diabaikan")
+                            try { session.close() } catch (_: Throwable) {}
+                            return
+                        }
                         log("Sesi terkonfigurasi (${outputs.size} output)")
                         captureSession = session
                         startPreview(device, session)
@@ -721,6 +732,7 @@ class MainActivity : Activity() {
     }
 
     private fun closeCamera() {
+        afPending = false
         try {
             captureSession?.close()
         } catch (t: Throwable) {
@@ -1185,8 +1197,8 @@ class MainActivity : Activity() {
         var afAuto = true
         var focusDiopter = 0f
         var awbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
-        var nrOff = true
-        var edgeOff = true
+        var nrOff = false
+        var edgeOff = false
     }
 
     private class ProRanges {
@@ -1243,13 +1255,53 @@ class MainActivity : Activity() {
     private fun proRequiredFormat(): Int =
         if (proSave == ProSave.JPEG) ImageFormat.JPEG else ImageFormat.YUV_420_888
 
-    /** Pro: utamakan 4000x3000 bila tersedia; selain itu ukuran terbesar. */
+    // ---- ukuran foto: daftar normal + ukuran high-res (getHighResolutionOutputSizes) ----
+    private var chosenSize: Size? = null
+    private var sizeOptions: List<Size> = emptyList()
+    private lateinit var spSize: Spinner
+    private lateinit var btnSize: Button
+
+    private fun areaOf(sz: Size): Long = sz.width.toLong() * sz.height
+
+    private fun sizesFor(c: CameraCharacteristics, fmt: Int): List<Size> {
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+        val std = map.getOutputSizes(fmt)?.toList() ?: emptyList()
+        val hi = map.getHighResolutionOutputSizes(fmt)?.toList() ?: emptyList()
+        return (std + hi).distinct()
+    }
+
+    /** Pilihan pengguna bila valid; Pro: 4000x3000 bila ada; selain itu ukuran terbesar (termasuk high-res). */
     private fun chooseStillSize(sizes: List<Size>): Size? {
+        val c = chosenSize
+        if (c != null && sizes.contains(c)) return c
         if (uiMode == UiMode.PRO) {
             val pref = sizes.firstOrNull { it.width == 4000 && it.height == 3000 }
             if (pref != null) return pref
         }
-        return sizes.maxByOrNull { it.width.toLong() * it.height }
+        return sizes.maxByOrNull { areaOf(it) }
+    }
+
+    private fun rebuildSizeUi() {
+        val cand = candidates.getOrNull(selectedIndex) ?: return
+        val all = sizesFor(cand.chars, selectedFormat).sortedByDescending { areaOf(it) }
+        sizeOptions = all
+        val eff = chooseStillSize(all)
+        val labels = all.map { "${it.width}x${it.height} (${f1(areaOf(it) / 1e6)} MP)" }
+        val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spSize.adapter = ad
+        val i = all.indexOf(eff)
+        if (i >= 0) spSize.setSelection(i)
+        btnSize.text = if (eff != null) "${eff.width}x${eff.height}" else "Ukuran"
+    }
+
+    private fun cycleSize() {
+        if (sizeOptions.isEmpty() || autoActive) return
+        val i = sizeOptions.indexOf(chooseStillSize(sizeOptions))
+        val next = sizeOptions[(i + 1) % sizeOptions.size]
+        chosenSize = next
+        log("Ukuran -> ${next.width}x${next.height}")
+        openSelectedCamera()
     }
 
     private fun SeekBar.onUserChange(cb: (Int) -> Unit) {
@@ -1376,6 +1428,7 @@ class MainActivity : Activity() {
             swEdge.isChecked = pro.edgeOff
             swNr.isEnabled = ranges.nrOffOk
             swEdge.isEnabled = ranges.edgeOffOk
+            rebuildSizeUi()
         } finally {
             bindingPro = false
         }
@@ -1383,6 +1436,22 @@ class MainActivity : Activity() {
     }
 
     private fun bindProControls() {
+        spSize = findViewById(R.id.spSize)
+        btnSize = findViewById(R.id.btnSize)
+        btnSize.setOnClickListener { cycleSize() }
+        spSize.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (bindingPro) return
+                val picked = sizeOptions.getOrNull(position) ?: return
+                if (picked != chooseStillSize(sizeOptions)) {
+                    chosenSize = picked
+                    log("Ukuran -> ${picked.width}x${picked.height}")
+                    openSelectedCamera()
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
         swAe = findViewById(R.id.swAe)
         tvIso = findViewById(R.id.tvIso)
         sbIso = findViewById(R.id.sbIso)
@@ -1513,7 +1582,9 @@ class MainActivity : Activity() {
         runOnUiThread {
             val p = pro
             tvIso.text = if (p.aeAuto) "ISO: auto ($lastIso)" else "ISO: ${p.iso}"
-            tvShutter.text = if (p.aeAuto) "Shutter: auto (${fmtShutter(lastExpNs)})" else "Shutter: ${fmtShutter(p.exposureNs)}"
+            val slowNs = if (p.aeAuto) lastExpNs else p.exposureNs
+            val slowHint = if (slowNs > 25_000_000L) "  - lambat, risiko goyang (tripod / ISO lebih tinggi)" else ""
+            tvShutter.text = (if (p.aeAuto) "Shutter: auto (${fmtShutter(lastExpNs)})" else "Shutter: ${fmtShutter(p.exposureNs)}") + slowHint
             tvEv.text = "EV: ${f1s(p.evIndex * ranges.evStep)}" + if (p.aeAuto) "" else "  (hanya aktif saat AE otomatis)"
             tvFocus.text = when {
                 ranges.minFocusDiopter <= 0f -> "Fokus: tetap (lensa ini tidak punya fokus manual)"
@@ -1576,6 +1647,12 @@ class MainActivity : Activity() {
     /** Callback repeating request: mencatat nilai AE/AF terakhir untuk label & titik awal mode manual. */
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (afPending) {
+                val st = result.get(CaptureResult.CONTROL_AF_STATE)
+                if (st == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                    finishAf("AF_STATE=$st")
+                }
+            }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExpNs = it }
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocus = it }
@@ -1590,7 +1667,61 @@ class MainActivity : Activity() {
     }
 
     // ---- capture & simpan ----
+    @Volatile private var afPending = false
+    private val afTimeoutRunnable = Runnable { finishAf("timeout") }
+
+    /** Pro + autofokus: kunci fokus dulu (AF trigger), baru ambil foto. Tanpa ini foto bisa diambil saat fokus masih bergeser. */
     private fun captureProStill(device: CameraDevice, session: CameraCaptureSession, reader: ImageReader) {
+        if (afPending) {
+            log("Masih menunggu fokus...")
+            return
+        }
+        val surf = previewSurface
+        if (!pro.afAuto || ranges.minFocusDiopter <= 0f || surf == null) {
+            doProCapture(device, session, reader)
+            return
+        }
+        try {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            req.addTarget(surf)
+            applyPro(req)
+            req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            afPending = true
+            log("Mengunci fokus (AF trigger) sebelum capture...")
+            session.capture(req.build(), null, bgHandler)
+            bgHandler?.postDelayed(afTimeoutRunnable, 2500L)
+        } catch (t: Throwable) {
+            afPending = false
+            logE("AF trigger gagal, capture langsung", t)
+            doProCapture(device, session, reader)
+        }
+    }
+
+    private fun finishAf(reason: String) {
+        if (!afPending) return
+        afPending = false
+        bgHandler?.removeCallbacks(afTimeoutRunnable)
+        val d = cameraDevice
+        val s = captureSession
+        val r = rawReader
+        log("AF selesai ($reason)")
+        if (d != null && s != null && r != null) doProCapture(d, s, r)
+    }
+
+    private fun cancelAfLock(device: CameraDevice, session: CameraCaptureSession) {
+        val surf = previewSurface ?: return
+        try {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            req.addTarget(surf)
+            applyPro(req)
+            req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+            session.capture(req.build(), null, bgHandler)
+        } catch (t: Throwable) {
+            logE("cancelAfLock", t)
+        }
+    }
+
+    private fun doProCapture(device: CameraDevice, session: CameraCaptureSession, reader: ImageReader) {
         try {
             val cand = candidates[selectedIndex]
             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
@@ -1603,6 +1734,7 @@ class MainActivity : Activity() {
             val tag = if (pro.aeAuto) "AE auto" else "ISO ${pro.iso}, ${fmtShutter(pro.exposureNs)}"
             log("Pro capture [${fmtName(selectedFormat)} -> $proSave] $tag pada ${cand.label}")
             session.capture(req.build(), captureCallback, bgHandler)
+            if (pro.afAuto && ranges.minFocusDiopter > 0f) cancelAfLock(device, session) // lanjut AF kontinu setelah foto
         } catch (e: CameraAccessException) {
             logE("captureProStill CameraAccessException reason=${e.reason}", e)
         } catch (t: Throwable) {

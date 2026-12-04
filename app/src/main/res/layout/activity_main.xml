@@ -120,6 +120,15 @@
                 android:textSize="11sp" />
 
             <Button
+                android:id="@+id/btnSize"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Ukuran"
+                android:textAllCaps="false"
+                android:textSize="11sp" />
+
+            <Button
                 android:id="@+id/btnAuto"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -315,15 +324,25 @@
                     android:id="@+id/swNr"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:checked="true"
                     android:text="Noise Reduction OFF (NR_OFF)" />
 
                 <Switch
                     android:id="@+id/swEdge"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:checked="true"
                     android:text="Edge Enhancement OFF (EDGE_OFF)" />
+
+                <!-- Resolusi (termasuk ukuran high-res bila ada) -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="6dp"
+                    android:text="Resolusi foto" />
+
+                <Spinner
+                    android:id="@+id/spSize"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
 
                 <!-- Format simpan -->
                 <TextView
