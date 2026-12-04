@@ -1,0 +1,5 @@
+{
+  "name": "CameraRawDebug (Android, JDK 17)",
+  "image": "mcr.microsoft.com/devcontainers/java:1-17-bookworm",
+  "postCreateCommand": "bash scripts/build.sh --setup-only"
+}
