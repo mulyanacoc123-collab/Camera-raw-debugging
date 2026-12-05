@@ -68,7 +68,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Camera RAW Debug v0.11
+ * Camera RAW Debug v0.12
  * Tujuan: menangkap RAW_SENSOR (.DNG) dari lensa ultrawide OnePlus 8 + log diagnosis
  * untuk membedakan glitch garis vertikal akibat hardware vs buffer/stride.
  */
@@ -76,7 +76,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.11"
+        const val APP_VERSION = "v0.12"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -246,7 +246,7 @@ class MainActivity : Activity() {
     // UI: layout XML (res/layout/activity_main.xml) + dua menu utama
     // =====================================================================
     private enum class UiMode { DEBUG, PRO }
-    private enum class ProSave { PNG, LINEAR_DNG, JPEG }
+    private enum class ProSave { PNG, LINEAR_DNG, RAW_DNG, JPEG }
 
     private var uiMode = UiMode.DEBUG
     private var proSave = ProSave.PNG
@@ -1053,7 +1053,7 @@ class MainActivity : Activity() {
      * RAW10: deteksi layout buffer yang sebenarnya (v0.11). Bila HAL mengisi frame yang lebih kecil dari yang
      * diumumkan (mis. 3200x2400 di dalam buffer 4656x3496), DNG ditulis dengan ukuran sebenarnya lewat BayerDngWriter.
      */
-    private fun processRaw10(image: Image, chars: CameraCharacteristics, meta: CaptureResult, base: String) {
+    private fun processRaw10(image: Image, chars: CameraCharacteristics, meta: CaptureResult, base: String, analyze: Boolean = true) {
         val plane = image.planes[0]
         val srcBuf = plane.buffer.duplicate()
         srcBuf.rewind()
@@ -1064,7 +1064,7 @@ class MainActivity : Activity() {
             ?.map { intArrayOf(it.width, it.height) } ?: emptyList()
         val lay = Raw10Layout.detect(data, plane.rowStride, image.width, image.height, sizes)
         log(lay.describe())
-        log(analyzeColumns(image, base, lay))
+        if (analyze) log(analyzeColumns(image, base, lay))
         val uri = saveToDownloads("$base.dng", "image/x-adobe-dng") { os ->
             if (lay.nominal) {
                 val dng = DngCreator(chars, meta)
@@ -1091,6 +1091,7 @@ class MainActivity : Activity() {
         log("DNG tersimpan: $OUT_DIR$base.dng ${lay.width}x${lay.height} ($uri)" +
             (if (lay.nominal) "" else " [layout dikoreksi; tanpa lens-shading/opcode DngCreator]"))
         runOnUiThread { Toast.makeText(this, "DNG tersimpan: $base.dng", Toast.LENGTH_LONG).show() }
+        playSavedSound(true)
     }
 
     private fun processCapture(image: Image, result: TotalCaptureResult) {
@@ -1147,6 +1148,7 @@ class MainActivity : Activity() {
                         }
                         log("DNG tersimpan: $OUT_DIR$base.dng ($uri)")
                         runOnUiThread { Toast.makeText(this, "DNG tersimpan: $base.dng", Toast.LENGTH_LONG).show() }
+                        playSavedSound(true)
                     } finally {
                         dng.close()
                     }
@@ -1158,6 +1160,7 @@ class MainActivity : Activity() {
                     buf.get(bytes)
                     saveToDownloads("$base.jpg", "image/jpeg") { os -> os.write(bytes) }
                     log("JPEG tersimpan: $OUT_DIR$base.jpg")
+                    playSavedSound(true)
                 }
                 else -> log("Format $fname belum ditangani aplikasi ini")
             }
@@ -1168,6 +1171,7 @@ class MainActivity : Activity() {
             logE("DngCreator/writeImage IllegalArgumentException (metadata atau ukuran tidak cocok?)", e)
         } catch (t: Throwable) {
             logE("processCapture", t)
+            playSavedSound(false)
         } finally {
             try {
                 image.close()
@@ -1353,7 +1357,11 @@ class MainActivity : Activity() {
     private lateinit var btnProCapture: Button
 
     private fun proRequiredFormat(): Int =
-        if (proSave == ProSave.JPEG) ImageFormat.JPEG else ImageFormat.YUV_420_888
+        when (proSave) {
+            ProSave.JPEG -> ImageFormat.JPEG
+            ProSave.RAW_DNG -> ImageFormat.RAW10
+            else -> ImageFormat.YUV_420_888
+        }
 
     // ---- ukuran foto: daftar normal + ukuran high-res (getHighResolutionOutputSizes) ----
     private var chosenSize: Size? = null
@@ -1634,6 +1642,7 @@ class MainActivity : Activity() {
         rgSave.setOnCheckedChangeListener { _, id ->
             val s = when (id) {
                 R.id.rbDng -> ProSave.LINEAR_DNG
+                R.id.rbRaw -> ProSave.RAW_DNG
                 R.id.rbJpeg -> ProSave.JPEG
                 else -> ProSave.PNG
             }
@@ -1660,6 +1669,19 @@ class MainActivity : Activity() {
     }
 
     private fun onProSaveChanged(s: ProSave) {
+        if (s == ProSave.RAW_DNG && uiMode == UiMode.PRO) {
+            val cand = candidates.getOrNull(selectedIndex)
+            if (cand != null && sizesFor(cand.chars, ImageFormat.RAW10).isEmpty()) {
+                log("Pro: ${cand.label} tidak punya RAW10, format simpan tetap ${proSave}")
+                Toast.makeText(this, "Kamera ini tidak mendukung RAW10", Toast.LENGTH_LONG).show()
+                rgSave.check(when (proSave) {
+                    ProSave.LINEAR_DNG -> R.id.rbDng
+                    ProSave.JPEG -> R.id.rbJpeg
+                    else -> R.id.rbPng
+                })
+                return
+            }
+        }
         proSave = s
         log("Pro: format simpan -> $s")
         if (uiMode == UiMode.PRO) {
@@ -1860,7 +1882,15 @@ class MainActivity : Activity() {
             workExecutor.execute {
                 try {
                     val name: String
-                    if (fmt == ImageFormat.JPEG) {
+                    if (fmt == ImageFormat.RAW10) {
+                        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                        val expMs = (result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1_000_000L
+                        val base = "PRO_RAW10_${APP_VERSION}_${stamp}_cam${tag}_iso${iso}_${expMs}ms"
+                        val physResult: CaptureResult =
+                            cand.physicalId?.let { result.physicalCameraResults[it] } ?: result
+                        processRaw10(image, cand.chars, physResult, base, analyze = false)
+                        return@execute
+                    } else if (fmt == ImageFormat.JPEG) {
                         name = "PRO_${APP_VERSION}_${stamp}_cam$tag.jpg"
                         val buf = image.planes[0].buffer
                         val bytes = ByteArray(buf.remaining())
@@ -1877,9 +1907,11 @@ class MainActivity : Activity() {
                     }
                     log("Pro tersimpan: $OUT_DIR$name")
                     runOnUiThread { Toast.makeText(this, "Tersimpan: $name", Toast.LENGTH_LONG).show() }
+                    playSavedSound(true)
                 } catch (t: Throwable) {
                     logE("processProCapture (simpan $save)", t)
                     runOnUiThread { Toast.makeText(this, "Gagal menyimpan, lihat log Debug", Toast.LENGTH_LONG).show() }
+                    playSavedSound(false)
                 } finally {
                     try { image.close() } catch (_: Throwable) {}
                     saveLogToDownloads()
@@ -1888,6 +1920,27 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             logE("workExecutor.execute", t)
             try { image.close() } catch (_: Throwable) {}
+        }
+    }
+
+    // =====================================================================
+    // Suara penanda: berbunyi setelah file benar-benar selesai ditulis ke penyimpanan
+    // =====================================================================
+    private val soundHandler = Handler(android.os.Looper.getMainLooper())
+
+    private fun playSavedSound(ok: Boolean) {
+        soundHandler.post {
+            try {
+                val tg = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 100)
+                if (ok) {
+                    tg.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 300)      // berhasil: dua nada tinggi
+                } else {
+                    tg.startTone(android.media.ToneGenerator.TONE_PROP_NACK, 500)     // gagal: nada rendah
+                }
+                soundHandler.postDelayed({ try { tg.release() } catch (_: Throwable) {} }, 900L)
+            } catch (t: Throwable) {
+                Log.e(TAG, "playSavedSound gagal", t)
+            }
         }
     }
 
