@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Camera RAW Debug v0.10 - build APK di GitHub Codespaces (headless Linux)
+# Camera RAW Debug v0.11 - build APK di GitHub Codespaces (headless Linux)
 # Pemakaian:  ./scripts/build.sh            -> build, hasil di dist/app-debug.apk
 #             ./scripts/build.sh --setup-only -> hanya siapkan JDK/SDK/Gradle (dipakai devcontainer)
 #             ./scripts/build.sh --serve    -> build lalu buka server HTTP port 8000 untuk unduh APK

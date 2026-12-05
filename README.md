@@ -1,4 +1,4 @@
-# Camera RAW Debug v0.10
+# Camera RAW Debug v0.11
 
 Aplikasi Camera2 (Kotlin) untuk OnePlus 8 dengan dua menu (tombol di bagian atas layar):
 
@@ -13,4 +13,4 @@ Push ke `main` -> tab **Actions** -> run "Build APK" -> unduh artifact (berisi a
 Codespace baru menyiapkan JDK 17 + Android SDK + Gradle wrapper otomatis (`.devcontainer`). Lalu `./scripts/build.sh` -> `dist/app-debug.apk`.
 
 ## Output di HP
-Folder `Download/CameraRawDebug/`: `PRO_v0.10_<waktu>_cam<id>.png|.dng|.jpg`, `camera_debug.log`, dan file uji dari menu Debug.
+Folder `Download/CameraRawDebug/`: `PRO_v0.11_<waktu>_cam<id>.png|.dng|.jpg`, `camera_debug.log`, dan file uji dari menu Debug.

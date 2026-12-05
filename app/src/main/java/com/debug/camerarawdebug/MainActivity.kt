@@ -68,7 +68,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Camera RAW Debug v0.10
+ * Camera RAW Debug v0.11
  * Tujuan: menangkap RAW_SENSOR (.DNG) dari lensa ultrawide OnePlus 8 + log diagnosis
  * untuk membedakan glitch garis vertikal akibat hardware vs buffer/stride.
  */
@@ -76,7 +76,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.10"
+        const val APP_VERSION = "v0.11"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -1004,6 +1004,95 @@ class MainActivity : Activity() {
         return out
     }
 
+    /** Nilai orientasi EXIF (1/6/3/8) dari SENSOR_ORIENTATION. */
+    private fun exifOrientationOf(chars: CameraCharacteristics): Int =
+        when ((chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) % 360) {
+            90 -> 6
+            180 -> 3
+            270 -> 8
+            else -> 1
+        }
+
+    private fun blackLevelsOf(chars: CameraCharacteristics, meta: CaptureResult): IntArray {
+        val dyn = meta.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        if (dyn != null && dyn.size >= 4) return IntArray(4) { (dyn[it] + 0.5f).toInt() }
+        val pat = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        if (pat != null) {
+            return intArrayOf(
+                pat.getOffsetForIndex(0, 0), pat.getOffsetForIndex(1, 0),
+                pat.getOffsetForIndex(0, 1), pat.getOffsetForIndex(1, 1)
+            )
+        }
+        return IntArray(4)
+    }
+
+    private fun colorMatrixOf(chars: CameraCharacteristics): IntArray? {
+        val t = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) ?: return null
+        val arr = Array(9) { android.util.Rational(0, 1) }
+        t.copyElements(arr, 0)
+        val out = IntArray(18)
+        for (i in 0 until 9) {
+            out[2 * i] = arr[i].numerator
+            out[2 * i + 1] = arr[i].denominator
+        }
+        return out
+    }
+
+    private fun neutralOf(meta: CaptureResult): IntArray? {
+        val n = meta.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT) ?: return null
+        if (n.size < 3) return null
+        val out = IntArray(6)
+        for (i in 0 until 3) {
+            out[2 * i] = n[i].numerator
+            out[2 * i + 1] = n[i].denominator
+        }
+        return out
+    }
+
+    /**
+     * RAW10: deteksi layout buffer yang sebenarnya (v0.11). Bila HAL mengisi frame yang lebih kecil dari yang
+     * diumumkan (mis. 3200x2400 di dalam buffer 4656x3496), DNG ditulis dengan ukuran sebenarnya lewat BayerDngWriter.
+     */
+    private fun processRaw10(image: Image, chars: CameraCharacteristics, meta: CaptureResult, base: String) {
+        val plane = image.planes[0]
+        val srcBuf = plane.buffer.duplicate()
+        srcBuf.rewind()
+        val data = ByteArray(srcBuf.remaining())
+        srcBuf.get(data)
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.YUV_420_888)
+            ?.map { intArrayOf(it.width, it.height) } ?: emptyList()
+        val lay = Raw10Layout.detect(data, plane.rowStride, image.width, image.height, sizes)
+        log(lay.describe())
+        log(analyzeColumns(image, base, lay))
+        val uri = saveToDownloads("$base.dng", "image/x-adobe-dng") { os ->
+            if (lay.nominal) {
+                val dng = DngCreator(chars, meta)
+                try {
+                    dng.setOrientation(exifOrientationOf(chars))
+                    dng.writeByteBuffer(os, Size(image.width, image.height), unpackToRaw16(image), 0L)
+                } finally {
+                    dng.close()
+                }
+            } else {
+                val m = BayerDngWriter.Meta(
+                    chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0,
+                    blackLevelsOf(chars, meta),
+                    chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023,
+                    colorMatrixOf(chars),
+                    neutralOf(meta),
+                    chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 21,
+                    exifOrientationOf(chars),
+                    Build.MANUFACTURER, Build.MODEL, "CameraRawDebug $APP_VERSION"
+                )
+                BayerDngWriter.writeRaw10(os, data, lay, m)
+            }
+        }
+        log("DNG tersimpan: $OUT_DIR$base.dng ${lay.width}x${lay.height} ($uri)" +
+            (if (lay.nominal) "" else " [layout dikoreksi; tanpa lens-shading/opcode DngCreator]"))
+        runOnUiThread { Toast.makeText(this, "DNG tersimpan: $base.dng", Toast.LENGTH_LONG).show() }
+    }
+
     private fun processCapture(image: Image, result: TotalCaptureResult) {
         if (uiMode == UiMode.PRO) {
             processProCapture(image, result)
@@ -1036,12 +1125,18 @@ class MainActivity : Activity() {
             log(sb.toString())
 
             when (fmt) {
-                ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12 -> {
+                ImageFormat.RAW10 -> {
+                    val physResult: CaptureResult =
+                        cand.physicalId?.let { result.physicalCameraResults[it] } ?: result
+                    processRaw10(image, cand.chars, physResult, base)
+                }
+                ImageFormat.RAW_SENSOR, ImageFormat.RAW12 -> {
                     log(analyzeColumns(image, base))
                     val physResult: CaptureResult =
                         cand.physicalId?.let { result.physicalCameraResults[it] } ?: result
                     val dng = DngCreator(cand.chars, physResult)
                     try {
+                        dng.setOrientation(exifOrientationOf(cand.chars))
                         val uri = saveToDownloads("$base.dng", "image/x-adobe-dng") { os ->
                             if (fmt == ImageFormat.RAW_SENSOR) {
                                 dng.writeImage(os, image)
@@ -1085,14 +1180,14 @@ class MainActivity : Activity() {
     // =====================================================================
     // Analisis kolom: cari kolom yang menyimpang dari tetangga satu-warna
     // =====================================================================
-    private fun analyzeColumns(image: Image, base: String): String {
+    private fun analyzeColumns(image: Image, base: String, lay: Raw10Layout.Layout? = null): String {
         return try {
             val fmt = image.format
             val plane = image.planes[0]
             val buf = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-            val w = image.width
-            val h = image.height
-            val rs = plane.rowStride
+            val w = lay?.width ?: image.width
+            val h = lay?.height ?: image.height
+            val rs = lay?.stride ?: plane.rowStride
             val ps = plane.pixelStride
             val bayer = fmt != ImageFormat.YUV_420_888
             val rowBytes = expectedRowBytes(fmt, w, ps)
@@ -1125,20 +1220,24 @@ class MainActivity : Activity() {
             val mean = DoubleArray(w) { sums[it] / n }
             val globalMean = mean.average()
 
-            // Estimasi noise piksel dari patch 64x64 di tengah (hanya satu warna Bayer: x,y genap)
-            val cx = (w / 2) and 1.inv()
-            val cy = (h / 2) and 1.inv()
-            val pv = ArrayList<Double>()
+            // Estimasi noise piksel dari selisih piksel satu-warna bertetangga (x dan x+2) di patch tengah:
+            // kebal terhadap gradien adegan (v0.11; sebelumnya memakai simpangan baku patch dan bisa jatuh ke area kosong)
+            val cx = max(0, w / 2 - 32) and 1.inv()
+            val cy = max(0, h / 2 - 32) and 1.inv()
+            var dsum = 0.0
+            var dn = 0
             var dy = 0
             while (dy < 64 && cy + dy < h) {
                 var dx = 0
-                while (dx < 64 && cx + dx < w) {
-                    pv.add(read(cx + dx, cy + dy).toDouble()); dx += 2
+                while (dx < 62 && cx + dx + 2 < w) {
+                    val d = (read(cx + dx, cy + dy) - read(cx + dx + 2, cy + dy)).toDouble()
+                    dsum += d * d
+                    dn++
+                    dx += 2
                 }
                 dy += 2
             }
-            val pm = pv.average()
-            val pixNoise = sqrt(pv.sumOf { (it - pm) * (it - pm) } / pv.size)
+            val pixNoise = if (dn > 0) sqrt(dsum / dn / 2.0) else 0.0
             val noiseCol = pixNoise / sqrt(n.toDouble())
 
             val s1 = if (bayer) 2 else 1
@@ -1167,7 +1266,8 @@ class MainActivity : Activity() {
             val sb = StringBuilder("--- ANALISIS KOLOM ${fmtName(fmt)} (${n} baris disampel, langkah $step) ---\n")
             sb.append("  rata-rata global=${f1(globalMean)}\n")
             sb.append("  noise piksel (patch tengah)=${f2(pixNoise)} -> noise yang diharapkan pada rata-rata kolom=${f2(noiseCol)}\n")
-            sb.append("  deviasi antar-kolom: RMS=${f2(rmsDev)} | sigma(MAD)=${f2(sigmaMad)} | rasio RMS/noise=${f1(rmsDev / max(noiseCol, 1e-6))}\n")
+            val ratioTxt = if (pixNoise < 0.05) "n/a (noise piksel ~0: patch seragam atau kosong, rasio tidak bermakna)" else f1(rmsDev / max(noiseCol, 1e-6))
+            sb.append("  deviasi antar-kolom: RMS=${f2(rmsDev)} | sigma(MAD)=${f2(sigmaMad)} | rasio RMS/noise=$ratioTxt\n")
             sb.append("  (rasio >> 3 pada frame gelap/rata = ada pola kolom tetap/fixed-pattern; frame bergambar ikut menaikkan rasio)\n")
             sb.append("  ambang=${f2(thr)} | kolom menyimpang=${flagged.size} dari ${range.count()}\n")
             val phase = (0 until 4).map { ph -> range.filter { it % 4 == ph }.let { l -> if (l.isEmpty()) 0.0 else l.sumOf { abs(dev[it]) } / l.size } }
