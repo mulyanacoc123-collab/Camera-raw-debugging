@@ -68,7 +68,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Camera RAW Debug v0.12
+ * Camera RAW Debug v0.13
  * Tujuan: menangkap RAW_SENSOR (.DNG) dari lensa ultrawide OnePlus 8 + log diagnosis
  * untuk membedakan glitch garis vertikal akibat hardware vs buffer/stride.
  */
@@ -76,7 +76,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.12"
+        const val APP_VERSION = "v0.13"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -733,6 +733,7 @@ class MainActivity : Activity() {
 
     private fun closeCamera() {
         afPending = false
+        if (bracketRunning) bracketEnd("kamera ditutup")
         try {
             captureSession?.close()
         } catch (t: Throwable) {
@@ -1355,6 +1356,7 @@ class MainActivity : Activity() {
     private lateinit var tvProInfo: TextView
     private lateinit var btnProCamera: Button
     private lateinit var btnProCapture: Button
+    private lateinit var btnProBracket: Button
 
     private fun proRequiredFormat(): Int =
         when (proSave) {
@@ -1581,6 +1583,7 @@ class MainActivity : Activity() {
         tvProInfo = findViewById(R.id.tvProInfo)
         btnProCamera = findViewById(R.id.btnProCamera)
         btnProCapture = findViewById(R.id.btnProCapture)
+        btnProBracket = findViewById(R.id.btnProBracket)
 
         swAe.setOnCheckedChangeListener { _, checked ->
             if (!bindingPro) {
@@ -1650,6 +1653,7 @@ class MainActivity : Activity() {
         }
         btnProCamera.setOnClickListener { cycleCamera() }
         btnProCapture.setOnClickListener { captureRaw() }
+        btnProBracket.setOnClickListener { startBracket() }
     }
 
     private fun setIsoProgress(p: Int) {
@@ -1778,6 +1782,7 @@ class MainActivity : Activity() {
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExpNs = it }
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocus = it }
+            if (bracketRunning && bracketWaitAe) bracketOnPreviewResult(result)
             if (uiMode == UiMode.PRO && pro.aeAuto) {
                 val now = System.currentTimeMillis()
                 if (now - lastLabelTs > 500L) {
@@ -1856,7 +1861,7 @@ class MainActivity : Activity() {
             val tag = if (pro.aeAuto) "AE auto" else "ISO ${pro.iso}, ${fmtShutter(pro.exposureNs)}"
             log("Pro capture [${fmtName(selectedFormat)} -> $proSave] $tag pada ${cand.label}")
             session.capture(req.build(), captureCallback, bgHandler)
-            if (pro.afAuto && ranges.minFocusDiopter > 0f) cancelAfLock(device, session) // lanjut AF kontinu setelah foto
+            if (pro.afAuto && ranges.minFocusDiopter > 0f && bracketRemaining == 0) cancelAfLock(device, session) // lanjut AF kontinu setelah foto
         } catch (e: CameraAccessException) {
             logE("captureProStill CameraAccessException reason=${e.reason}", e)
         } catch (t: Throwable) {
@@ -1868,8 +1873,11 @@ class MainActivity : Activity() {
         val cand = candidates[selectedIndex]
         val rot = cand.chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val save = proSave
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val bracketFrame = bracketRunning
+        val stamp = if (bracketFrame) bracketStamp else SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val tag = cand.physicalId ?: cand.logicalId
+        val brTag = if (bracketFrame) bracketNameTag(result) else ""
+        if (bracketFrame) bracketRecord(result)
         val fmt = image.format
         val sb = StringBuilder("--- PRO CAPTURE ${fmtName(fmt)} ${image.width}x${image.height} rotasi=$rot simpan=$save ---\n")
         for ((i, pl) in image.planes.withIndex()) {
@@ -1885,7 +1893,7 @@ class MainActivity : Activity() {
                     if (fmt == ImageFormat.RAW10) {
                         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
                         val expMs = (result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1_000_000L
-                        val base = "PRO_RAW10_${APP_VERSION}_${stamp}_cam${tag}_iso${iso}_${expMs}ms"
+                        val base = "PRO_RAW10_${APP_VERSION}_${stamp}_cam${tag}${brTag}_iso${iso}_${expMs}ms"
                         val physResult: CaptureResult =
                             cand.physicalId?.let { result.physicalCameraResults[it] } ?: result
                         processRaw10(image, cand.chars, physResult, base, analyze = false)
@@ -1915,12 +1923,224 @@ class MainActivity : Activity() {
                 } finally {
                     try { image.close() } catch (_: Throwable) {}
                     saveLogToDownloads()
+                    if (bracketFrame) bracketFrameDone()
                 }
             }
         } catch (t: Throwable) {
             logE("workExecutor.execute", t)
             try { image.close() } catch (_: Throwable) {}
+            if (bracketFrame) bracketEnd("gagal menjadwalkan penyimpanan")
         }
+    }
+
+    // =====================================================================
+    // Bracket AE (v0.13): 3 frame RAW10 dengan AE compensation berbeda, tiap frame jadi DNG sendiri.
+    // Tanpa merge. Urutan: frame tengah, lalu -1 EV, lalu +1 EV (relatif terhadap slider EV saat ini).
+    // =====================================================================
+    private class BracketRec(val evReq: Int, val evApplied: Int?, val iso: Int, val expNs: Long)
+
+    private val bracketStops = 1.0f
+    private val bracketSettleFrames = 6
+    private val bracketSettleTimeoutMs = 2500L
+    private val bracketFrameTimeoutMs = 20_000L
+
+    @Volatile private var bracketRunning = false
+    @Volatile private var bracketWaitAe = false
+    @Volatile private var bracketRemaining = 0
+    @Volatile private var bracketSkip = 0
+    private var bracketPlan: List<Int> = emptyList()
+    private var bracketIdx = 0
+    private var bracketCenter = 0
+    private var bracketStamp = ""
+    private val bracketRecs = ArrayList<BracketRec>()
+
+    private val bracketSettleTimeout = Runnable { bracketShoot("batas waktu AE") }
+    private val bracketFrameTimeout = Runnable { bracketEnd("frame tidak selesai dalam ${bracketFrameTimeoutMs / 1000} detik") }
+
+    private fun toastLong(msg: String) {
+        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+    }
+
+    private fun setBracketButtons(enabled: Boolean) {
+        runOnUiThread {
+            btnProBracket.isEnabled = enabled
+            btnProCapture.isEnabled = enabled
+        }
+    }
+
+    private fun showEvOnSlider() {
+        runOnUiThread {
+            bindingPro = true
+            try {
+                sbEv.progress = (pro.evIndex - ranges.evMinIdx).coerceIn(0, sbEv.max)
+            } finally {
+                bindingPro = false
+            }
+            updateProLabels()
+        }
+    }
+
+    private fun evTag(v: Int): String = if (v < 0) "m${-v}" else "p$v"
+
+    /** Dipanggil di UI thread oleh tombol BRACKET 3x. */
+    private fun startBracket() {
+        val device = cameraDevice
+        val session = captureSession
+        val reader = rawReader
+        if (uiMode != UiMode.PRO) return
+        if (bracketRunning) {
+            log("Bracket masih berjalan")
+            return
+        }
+        if (device == null || session == null || reader == null) {
+            log("Bracket: kamera/sesi belum siap")
+            return
+        }
+        if (proSave != ProSave.RAW_DNG || selectedFormat != ImageFormat.RAW10) {
+            toastLong("Bracket butuh format simpan RAW DNG")
+            return
+        }
+        if (previewSurface == null) {
+            toastLong("Bracket butuh Preview ON (untuk menunggu AE stabil)")
+            return
+        }
+        if (afPending) {
+            log("Bracket: masih menunggu fokus")
+            return
+        }
+        if (ranges.evStep <= 0f) {
+            toastLong("Kamera tidak melaporkan langkah EV")
+            return
+        }
+        // AE compensation hanya bekerja saat AE otomatis
+        pro.aeAuto = true
+        swAe.isChecked = true
+
+        val step = max(1, (bracketStops / ranges.evStep).roundToInt())
+        val c = pro.evIndex
+        val plan = listOf(c, c - step, c + step)
+            .map { it.coerceIn(ranges.evMinIdx, ranges.evMaxIdx) }
+            .distinct()
+        bracketCenter = c
+        bracketPlan = plan
+        bracketIdx = 0
+        bracketRecs.clear()
+        bracketRemaining = 0
+        bracketStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        bracketRunning = true
+        bracketWaitAe = false
+        setBracketButtons(false)
+        log("=== BRACKET AE mulai: EV idx $plan (langkah ${f2(ranges.evStep)} EV; 1 EV = $step idx), format ${fmtName(selectedFormat)} ===")
+        bgHandler?.post { bracketSetEv() }
+    }
+
+    /** bgHandler: pasang EV frame berikutnya ke repeating request, lalu tunggu AE stabil. */
+    private fun bracketSetEv() {
+        if (!bracketRunning) return
+        val d = cameraDevice
+        val s = captureSession
+        if (d == null || s == null) {
+            bracketEnd("kamera tertutup")
+            return
+        }
+        pro.evIndex = bracketPlan[bracketIdx]
+        showEvOnSlider()
+        bracketSkip = bracketSettleFrames
+        bracketWaitAe = true
+        log("Bracket ${bracketIdx + 1}/${bracketPlan.size}: EV idx ${pro.evIndex} (${f1s(pro.evIndex * ranges.evStep)} EV), menunggu AE stabil")
+        startPreview(d, s, true)
+        bgHandler?.postDelayed(bracketSettleTimeout, bracketSettleTimeoutMs)
+    }
+
+    /** bgHandler (callback preview): hitung frame dengan EV baru, tembak saat AE konvergen. */
+    private fun bracketOnPreviewResult(result: TotalCaptureResult) {
+        val applied = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
+        if (applied != null && applied != pro.evIndex) return // hasil ini masih memakai EV lama
+        if (bracketSkip > 0) {
+            bracketSkip--
+            return
+        }
+        val st = result.get(CaptureResult.CONTROL_AE_STATE)
+        if (st == null || st == CaptureResult.CONTROL_AE_STATE_CONVERGED || st == CaptureResult.CONTROL_AE_STATE_LOCKED) {
+            bracketShoot("AE_STATE=$st")
+        }
+    }
+
+    /** bgHandler: ambil satu frame bracket. Frame pertama mengunci fokus (AF trigger), sisanya langsung. */
+    private fun bracketShoot(reason: String) {
+        if (!bracketRunning || !bracketWaitAe) return
+        bracketWaitAe = false
+        bgHandler?.removeCallbacks(bracketSettleTimeout)
+        val d = cameraDevice
+        val s = captureSession
+        val r = rawReader
+        if (d == null || s == null || r == null) {
+            bracketEnd("kamera tertutup")
+            return
+        }
+        bracketRemaining = bracketPlan.size - bracketIdx - 1
+        log("Bracket: capture frame ${bracketIdx + 1}/${bracketPlan.size} ($reason)")
+        bgHandler?.postDelayed(bracketFrameTimeout, bracketFrameTimeoutMs)
+        if (bracketIdx == 0) captureProStill(d, s, r) else doProCapture(d, s, r)
+    }
+
+    /** Dipanggil dari processProCapture: catat nilai nyata frame ini. */
+    private fun bracketRecord(result: TotalCaptureResult) {
+        val req = bracketPlan.getOrElse(bracketIdx) { pro.evIndex }
+        bracketRecs.add(
+            BracketRec(
+                req,
+                result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION),
+                result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            )
+        )
+    }
+
+    private fun bracketNameTag(result: TotalCaptureResult): String {
+        val ev = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: bracketPlan.getOrElse(bracketIdx) { 0 }
+        return "_br${bracketIdx + 1}of${bracketPlan.size}_ev${evTag(ev)}"
+    }
+
+    /** Dipanggil (thread penyimpan) setelah file frame selesai ditulis. */
+    private fun bracketFrameDone() {
+        val h = bgHandler ?: return
+        h.post {
+            if (!bracketRunning) return@post
+            h.removeCallbacks(bracketFrameTimeout)
+            bracketIdx++
+            if (bracketIdx >= bracketPlan.size) bracketEnd(null) else bracketSetEv()
+        }
+    }
+
+    /** Akhiri bracket. reason == null berarti selesai normal. */
+    private fun bracketEnd(reason: String?) {
+        if (!bracketRunning) return
+        bracketRunning = false
+        bracketWaitAe = false
+        bracketRemaining = 0
+        bgHandler?.removeCallbacks(bracketSettleTimeout)
+        bgHandler?.removeCallbacks(bracketFrameTimeout)
+        pro.evIndex = bracketCenter
+        showEvOnSlider()
+        scheduleProUpdate()
+        setBracketButtons(true)
+        val sb = StringBuilder()
+        sb.append(if (reason == null) "=== BRACKET AE selesai" else "=== BRACKET AE dibatalkan: $reason")
+        sb.append(" (${bracketRecs.size}/${bracketPlan.size} frame) ===\n")
+        val c = bracketRecs.firstOrNull()
+        for (r in bracketRecs) {
+            val tot = r.iso.toDouble() * r.expNs
+            val meas = if (c != null && c.iso > 0 && c.expNs > 0L && tot > 0.0)
+                ln(tot / (c.iso.toDouble() * c.expNs)) / ln(2.0) else Double.NaN
+            val want = (r.evReq - bracketCenter) * ranges.evStep
+            sb.append("  EV idx ${r.evReq} (terterap ${r.evApplied}) ISO=${r.iso} shutter=${fmtShutter(r.expNs)}" +
+                " | ISO x shutter vs frame tengah: ${f1s(meas)} stop, diharapkan ${f1s(want)}\n")
+        }
+        log(sb.toString().trimEnd())
+        saveLogToDownloads()
+        if (reason == null) toastLong("Bracket selesai: ${bracketRecs.size} DNG tersimpan")
+        else toastLong("Bracket dibatalkan: $reason")
     }
 
     // =====================================================================
