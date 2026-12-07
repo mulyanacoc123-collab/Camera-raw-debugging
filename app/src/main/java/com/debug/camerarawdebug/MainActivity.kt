@@ -3,7 +3,10 @@ package com.debug.camerarawdebug
 import android.Manifest
 import android.app.Activity
 import android.content.ContentUris
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
@@ -77,7 +80,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.14"
+        const val APP_VERSION = "v0.14.1"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -98,6 +101,9 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var textureView: TextureView
     private lateinit var logView: TextView
+    private lateinit var proLogPanel: LinearLayout
+    private lateinit var proLogView: TextView
+    private lateinit var proLogScroll: ScrollView
     private lateinit var scroll: ScrollView
     private lateinit var btnCamera: Button
     private lateinit var btnPreview: Button
@@ -163,6 +169,10 @@ class MainActivity : Activity() {
         val text = synchronized(logLock) { logBuf.toString() }
         logView.text = if (text.length > 12000) text.takeLast(12000) else text
         scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+        if (::proLogPanel.isInitialized && proLogPanel.visibility == View.VISIBLE) {
+            proLogView.text = if (text.length > 30000) text.takeLast(30000) else text
+            proLogScroll.post { proLogScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+        }
     }
 
     // =====================================================================
@@ -275,6 +285,9 @@ class MainActivity : Activity() {
         statusView = findViewById(R.id.statusView)
         logView = findViewById(R.id.logView)
         scroll = findViewById(R.id.logScroll)
+        proLogPanel = findViewById(R.id.proLogPanel)
+        proLogView = findViewById(R.id.proLogView)
+        proLogScroll = findViewById(R.id.proLogScroll)
         btnCamera = findViewById(R.id.btnCamera)
         btnPreview = findViewById(R.id.btnPreview)
         btnMode = findViewById(R.id.btnMode)
@@ -302,6 +315,23 @@ class MainActivity : Activity() {
             val uri = saveLogToDownloads()
             Toast.makeText(this, if (uri != null) "Log disimpan di $OUT_DIR" else "Gagal simpan log", Toast.LENGTH_SHORT).show()
         }
+        // --- Log di menu Pro (v0.14.1) ---
+        findViewById<Button>(R.id.btnProLog).setOnClickListener {
+            proLogPanel.visibility = if (proLogPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            refreshLogView()
+        }
+        findViewById<Button>(R.id.btnLogClose).setOnClickListener { proLogPanel.visibility = View.GONE }
+        findViewById<Button>(R.id.btnLogSave).setOnClickListener {
+            val uri = saveLogToDownloads()
+            Toast.makeText(this, if (uri != null) "Log disimpan di $OUT_DIR" else "Gagal simpan log", Toast.LENGTH_SHORT).show()
+        }
+        findViewById<Button>(R.id.btnLogCopy).setOnClickListener {
+            val text = synchronized(logLock) { logBuf.toString() }
+            val cut = if (text.length > 60000) text.takeLast(60000) else text
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("camera_debug.log", cut))
+            Toast.makeText(this, "Log disalin (${cut.length} karakter)", Toast.LENGTH_SHORT).show()
+        }
         btnMode.setOnClickListener { cycleMode() }
         btnFormat.setOnClickListener { cycleFormat() }
         btnAuto.setOnClickListener { runAutoTest() }
@@ -319,6 +349,7 @@ class MainActivity : Activity() {
         val dbg = uiMode == UiMode.DEBUG
         debugPanel.visibility = if (dbg) View.VISIBLE else View.GONE
         proPanel.visibility = if (dbg) View.GONE else View.VISIBLE
+        if (::proLogPanel.isInitialized && dbg) proLogPanel.visibility = View.GONE
         navDebug.alpha = if (dbg) 1f else 0.45f
         navPro.alpha = if (dbg) 0.45f else 1f
     }

@@ -484,6 +484,14 @@
                 android:textAllCaps="false" />
 
             <Button
+                android:id="@+id/btnProLog"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="0.8"
+                android:text="LOG"
+                android:textAllCaps="false" />
+
+            <Button
                 android:id="@+id/btnProBracket"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -499,5 +507,62 @@
                 android:text="AMBIL FOTO"
                 android:textStyle="bold" />
         </LinearLayout>
+    </LinearLayout>
+
+    <!-- Log di menu Pro (v0.14.1): tombol LOG membuka/menutup panel ini -->
+    <LinearLayout
+        android:id="@+id/proLogPanel"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_marginTop="56dp"
+        android:background="#EE000000"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnLogCopy"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Salin semua"
+                android:textAllCaps="false" />
+
+            <Button
+                android:id="@+id/btnLogSave"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Simpan file"
+                android:textAllCaps="false" />
+
+            <Button
+                android:id="@+id/btnLogClose"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Tutup"
+                android:textAllCaps="false" />
+        </LinearLayout>
+
+        <ScrollView
+            android:id="@+id/proLogScroll"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <TextView
+                android:id="@+id/proLogView"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:padding="6dp"
+                android:textIsSelectable="true"
+                android:textSize="9sp"
+                android:typeface="monospace" />
+        </ScrollView>
     </LinearLayout>
 </FrameLayout>

@@ -1,4 +1,4 @@
-# Camera RAW Debug v0.14
+# Camera RAW Debug v0.14.1
 
 Aplikasi Camera2 (Kotlin) untuk OnePlus 8 dengan dua menu (tombol di bagian atas layar):
 
@@ -39,3 +39,7 @@ Panel Pro, bagian **Bracket**:
 
 Nama file RAW kini memuat mikrodetik: `..._iso<ISO>_<ms>ms_<us>us.dng`. Mode Shutter memakai tag `_br<n>of<N>_sh<m|p><persepuluh EV>`
 (mis. `_br2of5_shm10` = -1,0 EV). DNG Bayer hasil app kini juga menulis Exif ExposureTime dan ISO (dibaca merge nanti).
+
+## v0.14.1: Log di menu Pro
+
+Tombol **LOG** di baris bawah menu Pro membuka panel log. Tombol: **Salin semua** (ke papan klip, bisa ditempel ke chat), **Simpan file** (`camera_debug.log` di `Download/CameraRawDebug/`), **Tutup**. Teks log bisa dipilih. Panel menutup otomatis saat pindah ke menu Debug.
