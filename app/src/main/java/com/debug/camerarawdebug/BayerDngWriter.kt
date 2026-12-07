@@ -24,7 +24,9 @@ object BayerDngWriter {
         val orientation: Int,         // nilai EXIF 1..8
         val make: String,
         val model: String,
-        val software: String
+        val software: String,
+        val exposureNs: Long = 0L,    // v0.14: > 0 -> tulis Exif IFD (ExposureTime + ISO) agar merge bisa membaca eksposur dari file
+        val iso: Int = 0
     )
 
     private class Entry(val tag: Int, val type: Int, val count: Int, var data: ByteArray)
@@ -90,6 +92,8 @@ object BayerDngWriter {
         e.add(Entry(305, 2, sw.size, sw))                          // Software
         e.add(Entry(33421, 3, 2, shorts(2, 2)))                    // CFARepeatPatternDim
         e.add(Entry(33422, 1, 4, pattern))                         // CFAPattern
+        val hasExif = m.exposureNs > 0L
+        if (hasExif) e.add(Entry(34665, 4, 1, longs(0)))           // ExifIFD (offset diisi nanti)
         e.add(Entry(50706, 1, 4, byteArrayOf(1, 4, 0, 0)))         // DNGVersion
         e.add(Entry(50707, 1, 4, byteArrayOf(1, 1, 0, 0)))         // DNGBackwardVersion
         val um = ascii("${m.make} ${m.model}")
@@ -114,8 +118,20 @@ object BayerDngWriter {
                 extra += ((d.size + 1) and 1.inv()).toLong()
             }
         }
+        var exifOff = 0L
+        var exifRatOff = 0L
+        if (hasExif) {
+            if (extra % 2L != 0L) extra += 1L
+            exifOff = extra
+            extra += (2 + 3 * 12 + 4).toLong()   // IFD Exif: 3 entri
+            exifRatOff = extra
+            extra += 8L                          // nilai RATIONAL ExposureTime
+        }
         val imageOffset = extra
-        for (en in e) if (en.tag == 273) en.data = longs(imageOffset)
+        for (en in e) {
+            if (en.tag == 273) en.data = longs(imageOffset)
+            if (en.tag == 34665) en.data = longs(exifOff)
+        }
 
         val hdr = ByteBuffer.allocate(imageOffset.toInt()).order(ByteOrder.LITTLE_ENDIAN)
         hdr.put(0x49.toByte()).put(0x49.toByte())   // "II" = little-endian
@@ -140,6 +156,22 @@ object BayerDngWriter {
                 hdr.position(offsets[i].toInt())
                 hdr.put(e[i].data)
             }
+        }
+        if (hasExif) {
+            hdr.position(exifOff.toInt())
+            hdr.putShort(3.toShort())                                   // jumlah entri
+            hdr.putShort(33434.toShort()); hdr.putShort(5.toShort())    // ExposureTime, RATIONAL
+            hdr.putInt(1); hdr.putInt(exifRatOff.toInt())
+            hdr.putShort(34855.toShort()); hdr.putShort(3.toShort())    // ISOSpeedRatings, SHORT
+            hdr.putInt(1)
+            hdr.putShort(m.iso.coerceIn(0, 65535).toShort()); hdr.putShort(0.toShort())
+            hdr.putShort(36864.toShort()); hdr.putShort(7.toShort())    // ExifVersion, UNDEFINED x4
+            hdr.putInt(4)
+            hdr.put('0'.code.toByte()); hdr.put('2'.code.toByte()); hdr.put('3'.code.toByte()); hdr.put('0'.code.toByte())
+            hdr.putInt(0)                                               // tidak ada IFD berikutnya
+            hdr.position(exifRatOff.toInt())
+            val us = (m.exposureNs / 1000L).coerceAtLeast(1L)           // pembilang dalam mikrodetik, penyebut 1.000.000
+            hdr.putInt(us.toInt()); hdr.putInt(1_000_000)
         }
         os.write(hdr.array(), 0, hdr.capacity())
 

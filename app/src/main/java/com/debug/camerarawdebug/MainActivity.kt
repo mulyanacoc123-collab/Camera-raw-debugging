@@ -65,6 +65,7 @@ import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
@@ -76,7 +77,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.13"
+        const val APP_VERSION = "v0.14"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -1084,7 +1085,9 @@ class MainActivity : Activity() {
                     neutralOf(meta),
                     chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 21,
                     exifOrientationOf(chars),
-                    Build.MANUFACTURER, Build.MODEL, "CameraRawDebug $APP_VERSION"
+                    Build.MANUFACTURER, Build.MODEL, "CameraRawDebug $APP_VERSION",
+                    meta.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
+                    meta.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
                 )
                 BayerDngWriter.writeRaw10(os, data, lay, m)
             }
@@ -1654,6 +1657,7 @@ class MainActivity : Activity() {
         btnProCamera.setOnClickListener { cycleCamera() }
         btnProCapture.setOnClickListener { captureRaw() }
         btnProBracket.setOnClickListener { startBracket() }
+        bindBracketControls()
     }
 
     private fun setIsoProgress(p: Int) {
@@ -1728,6 +1732,7 @@ class MainActivity : Activity() {
             sbEv.isEnabled = p.aeAuto
             swAf.isEnabled = ranges.minFocusDiopter > 0f
             sbFocus.isEnabled = !p.afAuto && ranges.minFocusDiopter > 0f
+            updateBracketLabels()
         }
     }
 
@@ -1782,7 +1787,7 @@ class MainActivity : Activity() {
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExpNs = it }
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocus = it }
-            if (bracketRunning && bracketWaitAe) bracketOnPreviewResult(result)
+            if (bracketRunning && bracketWaitAe && bracketMode == BracketMode.AE) bracketOnPreviewResult(result)
             if (uiMode == UiMode.PRO && pro.aeAuto) {
                 val now = System.currentTimeMillis()
                 if (now - lastLabelTs > 500L) {
@@ -1892,8 +1897,10 @@ class MainActivity : Activity() {
                     val name: String
                     if (fmt == ImageFormat.RAW10) {
                         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-                        val expMs = (result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1_000_000L
-                        val base = "PRO_RAW10_${APP_VERSION}_${stamp}_cam${tag}${brTag}_iso${iso}_${expMs}ms"
+                        val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                        val expMs = expNs / 1_000_000L
+                        val expUs = expNs / 1000L
+                        val base = "PRO_RAW10_${APP_VERSION}_${stamp}_cam${tag}${brTag}_iso${iso}_${expMs}ms_${expUs}us"
                         val physResult: CaptureResult =
                             cand.physicalId?.let { result.physicalCameraResults[it] } ?: result
                         processRaw10(image, cand.chars, physResult, base, analyze = false)
@@ -1934,12 +1941,33 @@ class MainActivity : Activity() {
     }
 
     // =====================================================================
-    // Bracket AE (v0.13): 3 frame RAW10 dengan AE compensation berbeda, tiap frame jadi DNG sendiri.
-    // Tanpa merge. Urutan: frame tengah, lalu -1 EV, lalu +1 EV (relatif terhadap slider EV saat ini).
+    // Bracket (v0.14): 3 sampai 5 frame RAW10, tiap frame jadi DNG sendiri. Merge di aplikasi menyusul (v0.15).
+    //  - Mode AE: AE compensation berbeda per frame (tidak berubah bila ISO/shutter AE sudah mentok).
+    //  - Mode Shutter: ISO dan shutter frame tengah = nilai slider Pro (manual); frame lain hanya mengubah shutter.
+    // Urutan frame: tengah, -1, +1, -2, +2 (dikali langkah EV). Peringatan shutter panjang tidak memblokir.
     // =====================================================================
-    private class BracketRec(val evReq: Int, val evApplied: Int?, val iso: Int, val expNs: Long)
+    private enum class BracketMode { AE, SHUTTER }
 
-    private val bracketStops = 1.0f
+    private class BracketRec(
+        val offsetEv: Float,      // offset EV terhadap frame tengah (efektif, setelah dibatasi)
+        val reqExpNs: Long,       // shutter yang diminta (mode Shutter), 0 untuk mode AE
+        val evApplied: Int?,      // AE compensation yang dilaporkan HAL (mode AE)
+        val iso: Int,
+        val expNs: Long
+    )
+
+    private class BracketPlan(
+        val offsets: List<Float>,
+        val idx: List<Int>,       // mode AE: indeks AE compensation per frame
+        val exp: List<Long>,      // mode Shutter: shutter per frame (ns)
+        val notes: List<String>
+    )
+
+    private var brMode = BracketMode.AE
+    private var brCount = 3
+    private var brStepEv = 1.0f
+    private var brWarnNs = 125_000_000L   // 0 = tanpa peringatan
+
     private val bracketSettleFrames = 6
     private val bracketSettleTimeoutMs = 2500L
     private val bracketFrameTimeoutMs = 20_000L
@@ -1948,14 +1976,21 @@ class MainActivity : Activity() {
     @Volatile private var bracketWaitAe = false
     @Volatile private var bracketRemaining = 0
     @Volatile private var bracketSkip = 0
+    private var bracketMode = BracketMode.AE
+    private var bracketOffsets: List<Float> = emptyList()
     private var bracketPlan: List<Int> = emptyList()
+    private var bracketPlanExp: List<Long> = emptyList()
     private var bracketIdx = 0
     private var bracketCenter = 0
+    private var bracketCenterIso = 0
+    private var bracketCenterExp = 0L
     private var bracketStamp = ""
     private val bracketRecs = ArrayList<BracketRec>()
 
     private val bracketSettleTimeout = Runnable { bracketShoot("batas waktu AE") }
-    private val bracketFrameTimeout = Runnable { bracketEnd("frame tidak selesai dalam ${bracketFrameTimeoutMs / 1000} detik") }
+    private val bracketFrameTimeout = Runnable { bracketEnd("frame tidak selesai dalam batas waktu") }
+
+    private fun bracketSize(): Int = if (bracketMode == BracketMode.AE) bracketPlan.size else bracketPlanExp.size
 
     private fun toastLong(msg: String) {
         runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
@@ -1980,9 +2015,162 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showExpOnSlider() {
+        runOnUiThread {
+            bindingPro = true
+            try {
+                sbIso.progress = progressFromIso(pro.iso)
+                sbShutter.progress = progressFromExp(pro.exposureNs)
+            } finally {
+                bindingPro = false
+            }
+            updateProLabels()
+        }
+    }
+
     private fun evTag(v: Int): String = if (v < 0) "m${-v}" else "p$v"
 
-    /** Dipanggil di UI thread oleh tombol BRACKET 3x. */
+    /** Offset EV dalam persepuluh EV, mis. -1,0 EV -> m10, +0,5 EV -> p5. */
+    private fun offTag(off: Float): String {
+        val t = (off * 10f).roundToInt()
+        return if (t < 0) "m${-t}" else "p$t"
+    }
+
+    /** Offset EV per frame: tengah, -1, +1, -2, +2 (kali langkah EV), sebanyak brCount frame. */
+    private fun brOffsetsEv(): List<Float> {
+        val units = intArrayOf(0, -1, 1, -2, 2)
+        return (0 until brCount.coerceIn(3, 5)).map { units[it] * brStepEv }
+    }
+
+    private fun buildBracketPlan(mode: BracketMode, centerIdx: Int, centerExpNs: Long): BracketPlan {
+        val notes = ArrayList<String>()
+        val offs = ArrayList<Float>()
+        val idxs = ArrayList<Int>()
+        val exps = ArrayList<Long>()
+        val seen = HashSet<Long>()
+        for (off in brOffsetsEv()) {
+            if (mode == BracketMode.AE) {
+                val st = if (ranges.evStep > 0f) ranges.evStep else 0.1667f
+                val raw = centerIdx + (off / st).roundToInt()
+                val idx = raw.coerceIn(ranges.evMinIdx, ranges.evMaxIdx)
+                if (idx != raw) {
+                    notes.add("EV ${f1s(off)} melewati batas AE compensation (${f1s(ranges.evMinIdx * st)}..${f1s(ranges.evMaxIdx * st)} EV), dibatasi")
+                }
+                if (!seen.add(idx.toLong())) {
+                    notes.add("frame EV ${f1s(off)} sama dengan frame lain, dibuang")
+                    continue
+                }
+                offs.add((idx - centerIdx) * st)
+                idxs.add(idx)
+            } else {
+                val want = (centerExpNs * 2.0.pow(off.toDouble())).roundToLong()
+                val e = want.coerceIn(ranges.expMinNs, ranges.expMaxNs)
+                if (e != want) {
+                    notes.add("shutter ${fmtShutter(want)} di luar batas HAL (${fmtShutter(ranges.expMinNs)}..${fmtShutter(ranges.expMaxNs)}), dibatasi ke ${fmtShutter(e)}")
+                }
+                if (!seen.add(e)) {
+                    notes.add("frame ${f1s(off)} EV sama dengan frame lain setelah dibatasi, dibuang")
+                    continue
+                }
+                offs.add((ln(e.toDouble() / max(centerExpNs, 1L).toDouble()) / ln(2.0)).toFloat())
+                exps.add(e)
+            }
+        }
+        if (mode == BracketMode.SHUTTER && exps.isNotEmpty()) {
+            val longest = exps.maxOrNull() ?: 0L
+            if (brWarnNs > 0L && longest > brWarnNs) {
+                val total = exps.sum() / 1e9 + 1.5 * exps.size
+                notes.add("PERINGATAN: shutter terpanjang ${fmtShutter(longest)} lebih lambat dari ${fmtShutter(brWarnNs)}; pakai tripod. Perkiraan total ${f1(total)} detik")
+            }
+        }
+        return BracketPlan(offs, idxs, exps, notes)
+    }
+
+    // ---- UI bracket ----
+    private lateinit var rgBrMode: RadioGroup
+    private lateinit var spBrCount: Spinner
+    private lateinit var spBrStep: Spinner
+    private lateinit var spBrWarn: Spinner
+    private lateinit var tvBrPlan: TextView
+
+    private val brStepValues = floatArrayOf(0.5f, 1.0f, 1.5f, 2.0f)
+    private val brWarnValues = longArrayOf(66_666_666L, 125_000_000L, 250_000_000L, 1_000_000_000L, 0L)
+
+    private fun bindBracketControls() {
+        rgBrMode = findViewById(R.id.rgBrMode)
+        spBrCount = findViewById(R.id.spBrCount)
+        spBrStep = findViewById(R.id.spBrStep)
+        spBrWarn = findViewById(R.id.spBrWarn)
+        tvBrPlan = findViewById(R.id.tvBrPlan)
+
+        fun fill(sp: Spinner, labels: List<String>, sel: Int, onPick: (Int) -> Unit) {
+            val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+            ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            sp.adapter = ad
+            sp.setSelection(sel)
+            sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    onPick(position)
+                    updateBracketLabels()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+        fill(spBrCount, listOf("3 frame", "4 frame", "5 frame"), brCount - 3) { brCount = it + 3 }
+        fill(spBrStep, listOf("langkah 0,5 EV", "langkah 1 EV", "langkah 1,5 EV", "langkah 2 EV"), 1) { brStepEv = brStepValues[it] }
+        fill(
+            spBrWarn,
+            listOf("peringatan bila shutter > 1/15 s", "peringatan bila shutter > 1/8 s", "peringatan bila shutter > 1/4 s", "peringatan bila shutter > 1 s", "tanpa peringatan shutter"),
+            1
+        ) { brWarnNs = brWarnValues[it] }
+        rgBrMode.setOnCheckedChangeListener { _, id ->
+            brMode = if (id == R.id.rbBrShutter) BracketMode.SHUTTER else BracketMode.AE
+            updateBracketLabels()
+        }
+        updateBracketLabels()
+    }
+
+    /** Ringkasan rencana bracket (frame, shutter/EV, catatan, peringatan) di panel Pro. Aman dipanggil dari thread mana pun. */
+    private fun updateBracketLabels() {
+        runOnUiThread {
+            if (!::tvBrPlan.isInitialized) return@runOnUiThread
+            btnProBracket.text = "BRACKET ${brCount}x"
+            val sb = StringBuilder()
+            if (brMode == BracketMode.SHUTTER) {
+                val iso = if (pro.aeAuto && lastIso > 0) lastIso else pro.iso
+                val exp = if (pro.aeAuto && lastExpNs > 0L) lastExpNs else pro.exposureNs
+                val plan = buildBracketPlan(BracketMode.SHUTTER, 0, exp)
+                sb.append("Mode Shutter | ISO tetap $iso | tengah ${fmtShutter(exp)}\nShutter: ${plan.exp.joinToString(", ") { fmtShutter(it) }}")
+                for (n in plan.notes) sb.append("\n").append(n)
+                if (pro.aeAuto) sb.append("\n(AE akan dimatikan; ISO/shutter terakhir dipakai sebagai frame tengah)")
+            } else {
+                val plan = buildBracketPlan(BracketMode.AE, pro.evIndex, 0L)
+                sb.append("Mode AE | EV: ${plan.offsets.joinToString(", ") { f1s(it) }}\n(tidak berubah bila ISO/shutter AE sudah mentok; pakai mode Shutter)")
+                for (n in plan.notes) sb.append("\n").append(n)
+            }
+            tvBrPlan.text = sb.toString()
+        }
+    }
+
+    /** Matikan AE dan mulai manual dari nilai AE terakhir (dipakai Bracket Shutter). Thread UI. */
+    private fun switchToManualFromAe() {
+        pro.aeAuto = false
+        if (lastIso > 0) pro.iso = lastIso.coerceIn(ranges.isoMin, ranges.isoMax)
+        if (lastExpNs > 0L) pro.exposureNs = lastExpNs.coerceIn(ranges.expMinNs, ranges.expMaxNs)
+        bindingPro = true
+        try {
+            swAe.isChecked = false
+            sbIso.progress = progressFromIso(pro.iso)
+            sbShutter.progress = progressFromExp(pro.exposureNs)
+        } finally {
+            bindingPro = false
+        }
+        updateProLabels()
+        scheduleProUpdate()
+    }
+
+    /** Dipanggil di UI thread oleh tombol BRACKET. */
     private fun startBracket() {
         val device = cameraDevice
         val session = captureSession
@@ -2001,28 +2189,38 @@ class MainActivity : Activity() {
             return
         }
         if (previewSurface == null) {
-            toastLong("Bracket butuh Preview ON (untuk menunggu AE stabil)")
+            toastLong("Bracket butuh Preview ON")
             return
         }
         if (afPending) {
             log("Bracket: masih menunggu fokus")
             return
         }
-        if (ranges.evStep <= 0f) {
-            toastLong("Kamera tidak melaporkan langkah EV")
+        val mode = brMode
+        if (mode == BracketMode.AE) {
+            if (ranges.evStep <= 0f) {
+                toastLong("Kamera tidak melaporkan langkah EV")
+                return
+            }
+            // AE compensation hanya bekerja saat AE otomatis
+            pro.aeAuto = true
+            swAe.isChecked = true
+        } else if (pro.aeAuto) {
+            switchToManualFromAe()
+            toastLong("AE dimatikan: ISO ${pro.iso} dan shutter ${fmtShutter(pro.exposureNs)} (nilai AE terakhir) dipakai sebagai frame tengah")
+        }
+        val plan = buildBracketPlan(mode, pro.evIndex, pro.exposureNs)
+        if (plan.offsets.size < 2) {
+            toastLong("Bracket hanya menghasilkan ${plan.offsets.size} frame berbeda. ${plan.notes.joinToString(" ")}")
             return
         }
-        // AE compensation hanya bekerja saat AE otomatis
-        pro.aeAuto = true
-        swAe.isChecked = true
-
-        val step = max(1, (bracketStops / ranges.evStep).roundToInt())
-        val c = pro.evIndex
-        val plan = listOf(c, c - step, c + step)
-            .map { it.coerceIn(ranges.evMinIdx, ranges.evMaxIdx) }
-            .distinct()
-        bracketCenter = c
-        bracketPlan = plan
+        bracketMode = mode
+        bracketOffsets = plan.offsets
+        bracketPlan = plan.idx
+        bracketPlanExp = plan.exp
+        bracketCenter = pro.evIndex
+        bracketCenterIso = pro.iso
+        bracketCenterExp = pro.exposureNs
         bracketIdx = 0
         bracketRecs.clear()
         bracketRemaining = 0
@@ -2030,11 +2228,16 @@ class MainActivity : Activity() {
         bracketRunning = true
         bracketWaitAe = false
         setBracketButtons(false)
-        log("=== BRACKET AE mulai: EV idx $plan (langkah ${f2(ranges.evStep)} EV; 1 EV = $step idx), format ${fmtName(selectedFormat)} ===")
+        val modeName = if (mode == BracketMode.AE) "AE" else "SHUTTER"
+        log("=== BRACKET $modeName mulai: ${plan.offsets.size} frame, offset EV ${plan.offsets.joinToString(", ") { f1s(it) }}" +
+            (if (mode == BracketMode.SHUTTER) " | ISO tetap ${pro.iso}, shutter ${plan.exp.joinToString(", ") { fmtShutter(it) }}" else "") +
+            ", format ${fmtName(selectedFormat)} ===")
+        for (n in plan.notes) log("  catatan: $n")
+        if (plan.notes.isNotEmpty()) toastLong(plan.notes.joinToString("\n"))
         bgHandler?.post { bracketSetEv() }
     }
 
-    /** bgHandler: pasang EV frame berikutnya ke repeating request, lalu tunggu AE stabil. */
+    /** bgHandler: siapkan frame berikutnya. Mode AE: pasang EV lalu tunggu AE stabil. Mode Shutter: pasang shutter lalu langsung tembak. */
     private fun bracketSetEv() {
         if (!bracketRunning) return
         val d = cameraDevice
@@ -2043,16 +2246,27 @@ class MainActivity : Activity() {
             bracketEnd("kamera tertutup")
             return
         }
-        pro.evIndex = bracketPlan[bracketIdx]
-        showEvOnSlider()
-        bracketSkip = bracketSettleFrames
-        bracketWaitAe = true
-        log("Bracket ${bracketIdx + 1}/${bracketPlan.size}: EV idx ${pro.evIndex} (${f1s(pro.evIndex * ranges.evStep)} EV), menunggu AE stabil")
-        startPreview(d, s, true)
-        bgHandler?.postDelayed(bracketSettleTimeout, bracketSettleTimeoutMs)
+        val n = bracketSize()
+        if (bracketMode == BracketMode.AE) {
+            pro.evIndex = bracketPlan[bracketIdx]
+            showEvOnSlider()
+            bracketSkip = bracketSettleFrames
+            bracketWaitAe = true
+            log("Bracket ${bracketIdx + 1}/$n: EV idx ${pro.evIndex} (${f1s(pro.evIndex * ranges.evStep)} EV), menunggu AE stabil")
+            startPreview(d, s, true)
+            bgHandler?.postDelayed(bracketSettleTimeout, bracketSettleTimeoutMs)
+        } else {
+            pro.iso = bracketCenterIso
+            pro.exposureNs = bracketPlanExp[bracketIdx]
+            showExpOnSlider()
+            bracketWaitAe = true // tanda siap tembak untuk bracketShoot
+            log("Bracket ${bracketIdx + 1}/$n: ISO ${pro.iso}, shutter ${fmtShutter(pro.exposureNs)} (${f1s(bracketOffsets[bracketIdx])} EV), manual")
+            startPreview(d, s, true)
+            bracketShoot("shutter manual")
+        }
     }
 
-    /** bgHandler (callback preview): hitung frame dengan EV baru, tembak saat AE konvergen. */
+    /** bgHandler (callback preview, mode AE): hitung frame dengan EV baru, tembak saat AE konvergen. */
     private fun bracketOnPreviewResult(result: TotalCaptureResult) {
         val applied = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
         if (applied != null && applied != pro.evIndex) return // hasil ini masih memakai EV lama
@@ -2078,17 +2292,21 @@ class MainActivity : Activity() {
             bracketEnd("kamera tertutup")
             return
         }
-        bracketRemaining = bracketPlan.size - bracketIdx - 1
-        log("Bracket: capture frame ${bracketIdx + 1}/${bracketPlan.size} ($reason)")
-        bgHandler?.postDelayed(bracketFrameTimeout, bracketFrameTimeoutMs)
+        val n = bracketSize()
+        bracketRemaining = n - bracketIdx - 1
+        log("Bracket: capture frame ${bracketIdx + 1}/$n ($reason)")
+        val expMs = (if (bracketMode == BracketMode.SHUTTER) pro.exposureNs else max(lastExpNs, 0L)) / 1_000_000L
+        bgHandler?.postDelayed(bracketFrameTimeout, bracketFrameTimeoutMs + 3L * expMs)
         if (bracketIdx == 0) captureProStill(d, s, r) else doProCapture(d, s, r)
     }
 
     /** Dipanggil dari processProCapture: catat nilai nyata frame ini. */
     private fun bracketRecord(result: TotalCaptureResult) {
-        val req = bracketPlan.getOrElse(bracketIdx) { pro.evIndex }
+        val i = bracketIdx
+        val req = if (bracketMode == BracketMode.SHUTTER) bracketPlanExp.getOrElse(i) { 0L } else 0L
         bracketRecs.add(
             BracketRec(
+                bracketOffsets.getOrElse(i) { 0f },
                 req,
                 result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION),
                 result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
@@ -2098,8 +2316,13 @@ class MainActivity : Activity() {
     }
 
     private fun bracketNameTag(result: TotalCaptureResult): String {
-        val ev = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: bracketPlan.getOrElse(bracketIdx) { 0 }
-        return "_br${bracketIdx + 1}of${bracketPlan.size}_ev${evTag(ev)}"
+        val n = bracketSize()
+        return if (bracketMode == BracketMode.SHUTTER) {
+            "_br${bracketIdx + 1}of${n}_sh${offTag(bracketOffsets.getOrElse(bracketIdx) { 0f })}"
+        } else {
+            val ev = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: bracketPlan.getOrElse(bracketIdx) { 0 }
+            "_br${bracketIdx + 1}of${n}_ev${evTag(ev)}"
+        }
     }
 
     /** Dipanggil (thread penyimpan) setelah file frame selesai ditulis. */
@@ -2109,7 +2332,7 @@ class MainActivity : Activity() {
             if (!bracketRunning) return@post
             h.removeCallbacks(bracketFrameTimeout)
             bracketIdx++
-            if (bracketIdx >= bracketPlan.size) bracketEnd(null) else bracketSetEv()
+            if (bracketIdx >= bracketSize()) bracketEnd(null) else bracketSetEv()
         }
     }
 
@@ -2121,21 +2344,35 @@ class MainActivity : Activity() {
         bracketRemaining = 0
         bgHandler?.removeCallbacks(bracketSettleTimeout)
         bgHandler?.removeCallbacks(bracketFrameTimeout)
-        pro.evIndex = bracketCenter
-        showEvOnSlider()
+        if (bracketMode == BracketMode.AE) {
+            pro.evIndex = bracketCenter
+            showEvOnSlider()
+        } else {
+            pro.iso = bracketCenterIso
+            pro.exposureNs = bracketCenterExp
+            showExpOnSlider()
+        }
         scheduleProUpdate()
         setBracketButtons(true)
+        val modeName = if (bracketMode == BracketMode.AE) "AE" else "SHUTTER"
         val sb = StringBuilder()
-        sb.append(if (reason == null) "=== BRACKET AE selesai" else "=== BRACKET AE dibatalkan: $reason")
-        sb.append(" (${bracketRecs.size}/${bracketPlan.size} frame) ===\n")
+        sb.append(if (reason == null) "=== BRACKET $modeName selesai" else "=== BRACKET $modeName dibatalkan: $reason")
+        sb.append(" (${bracketRecs.size}/${bracketSize()} frame) ===\n")
         val c = bracketRecs.firstOrNull()
         for (r in bracketRecs) {
             val tot = r.iso.toDouble() * r.expNs
             val meas = if (c != null && c.iso > 0 && c.expNs > 0L && tot > 0.0)
                 ln(tot / (c.iso.toDouble() * c.expNs)) / ln(2.0) else Double.NaN
-            val want = (r.evReq - bracketCenter) * ranges.evStep
-            sb.append("  EV idx ${r.evReq} (terterap ${r.evApplied}) ISO=${r.iso} shutter=${fmtShutter(r.expNs)}" +
-                " | ISO x shutter vs frame tengah: ${f1s(meas)} stop, diharapkan ${f1s(want)}\n")
+            sb.append("  ${f1s(r.offsetEv)} EV (minta) | ISO=${r.iso} shutter=${fmtShutter(r.expNs)}")
+            if (r.reqExpNs > 0L) {
+                val dev = abs(r.expNs - r.reqExpNs).toDouble() / r.reqExpNs
+                sb.append(" (diminta ${fmtShutter(r.reqExpNs)}${if (dev > 0.05) ", HAL MENGUBAH SHUTTER" else ""})")
+            } else if (r.evApplied != null) {
+                sb.append(" (AE comp terterap ${r.evApplied})")
+            }
+            sb.append(" | ISO x shutter vs frame tengah: ${f1s(meas)} stop, diharapkan ${f1s(r.offsetEv)}")
+            if (!meas.isNaN() && abs(meas - r.offsetEv) > 0.3) sb.append("  <-- rasio eksposur menyimpang")
+            sb.append("\n")
         }
         log(sb.toString().trimEnd())
         saveLogToDownloads()

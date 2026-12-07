@@ -1,4 +1,4 @@
-# Camera RAW Debug v0.13
+# Camera RAW Debug v0.14
 
 Aplikasi Camera2 (Kotlin) untuk OnePlus 8 dengan dua menu (tombol di bagian atas layar):
 
@@ -13,7 +13,7 @@ Push ke `main` -> tab **Actions** -> run "Build APK" -> unduh artifact (berisi a
 Codespace baru menyiapkan JDK 17 + Android SDK + Gradle wrapper otomatis (`.devcontainer`). Lalu `./scripts/build.sh` -> `dist/app-debug.apk`.
 
 ## Output di HP
-Folder `Download/CameraRawDebug/`: `PRO_v0.13_<waktu>_cam<id>.png|.dng|.jpg`, `camera_debug.log`, dan file uji dari menu Debug.
+Folder `Download/CameraRawDebug/`: `PRO_v0.14_<waktu>_cam<id>.png|.dng|.jpg`, `camera_debug.log`, dan file uji dari menu Debug.
 
 ## v0.13: Bracket AE (eksperimen)
 
@@ -23,3 +23,19 @@ Nama file: `PRO_RAW10_v0.13_<waktu>_cam<id>_br<n>of3_ev<m|p><indeks>_iso<ISO>_<m
 (`m` = minus, `p` = plus; indeks dalam langkah EV kamera, sekitar 0,17 EV per langkah).
 Ringkasan di log: ISO x shutter tiap frame dibanding frame tengah (terukur vs diharapkan).
 Belum ada merge; ini hanya untuk membuktikan AE compensation berpengaruh di ultrawide.
+
+## v0.14: Bracket 3 sampai 5 frame + mode Shutter
+
+Panel Pro, bagian **Bracket**:
+
+- **Jumlah frame** 3, 4, atau 5. Urutan: tengah, -1, +1, -2, +2 (dikali langkah EV). 4 frame = tengah, -1, +1, -2.
+- **Langkah EV**: 0,5 / 1 / 1,5 / 2 EV.
+- **Mode AE comp.** (seperti v0.13): AE compensation berbeda per frame. Hanya berlaku sampai +-2 EV, dan tidak berubah bila ISO/shutter AE sudah mentok.
+- **Mode Shutter (ISO tetap)**: frame tengah = ISO dan shutter dari slider Pro (manual). Frame lain hanya mengubah shutter (kali/bagi 2 pangkat langkah EV), ISO tidak berubah.
+  Bila AE sedang ON saat tombol ditekan, AE dimatikan dan nilai AE terakhir dipakai sebagai frame tengah.
+- **Peringatan shutter** hanya pemberitahuan (tidak memblokir), bisa diatur 1/15 s .. 1 s atau dimatikan. Batas keras tetap dari HAL (rentang shutter kamera).
+- Ringkasan rencana (shutter/EV tiap frame, catatan, perkiraan total waktu) tampil di panel; log akhir membandingkan eksposur diminta vs terukur dan menandai bila HAL mengubah shutter.
+- Dua saklar "Merge otomatis" dan "Simpan frame asli" sudah ada tetapi belum aktif (merge di aplikasi menyusul v0.15).
+
+Nama file RAW kini memuat mikrodetik: `..._iso<ISO>_<ms>ms_<us>us.dng`. Mode Shutter memakai tag `_br<n>of<N>_sh<m|p><persepuluh EV>`
+(mis. `_br2of5_shm10` = -1,0 EV). DNG Bayer hasil app kini juga menulis Exif ExposureTime dan ISO (dibaca merge nanti).
