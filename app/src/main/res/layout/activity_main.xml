@@ -457,16 +457,22 @@
                     android:id="@+id/swBrMerge"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:enabled="false"
-                    android:text="Merge otomatis setelah bracket (belum aktif, v0.15)" />
+                    android:checked="true"
+                    android:text="Merge otomatis setelah bracket (DNG linear 16-bit)" />
 
                 <Switch
                     android:id="@+id/swBrKeep"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:checked="true"
-                    android:enabled="false"
-                    android:text="Simpan frame asli (belum aktif, v0.15)" />
+                    android:text="Simpan frame asli (satu DNG per frame)" />
+
+                <Button
+                    android:id="@+id/btnBrMerge"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Gabungkan bracket terakhir (dari memori)"
+                    android:textAllCaps="false" />
             </LinearLayout>
         </ScrollView>
 

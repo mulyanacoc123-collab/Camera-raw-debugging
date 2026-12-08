@@ -1,4 +1,4 @@
-# Camera RAW Debug v0.14.1
+# Camera RAW Debug v0.15
 
 Aplikasi Camera2 (Kotlin) untuk OnePlus 8 dengan dua menu (tombol di bagian atas layar):
 
@@ -43,3 +43,16 @@ Nama file RAW kini memuat mikrodetik: `..._iso<ISO>_<ms>ms_<us>us.dng`. Mode Shu
 ## v0.14.1: Log di menu Pro
 
 Tombol **LOG** di baris bawah menu Pro membuka panel log. Tombol: **Salin semua** (ke papan klip, bisa ditempel ke chat), **Simpan file** (`camera_debug.log` di `Download/CameraRawDebug/`), **Tutup**. Teks log bisa dipilih. Panel menutup otomatis saat pindah ke menu Debug.
+
+## v0.15: Merge bracket di aplikasi (OpenCV)
+
+- Setelah bracket 3 sampai 5 frame selesai, aplikasi bisa menggabungkannya menjadi **satu DNG linear 16-bit** (RGB, tanpa tone/gaya,
+  tetap di ruang warna kamera; rentang cahaya sampai beberapa stop di atas batas jenuh frame tengah). Nama: `PRO_<versi>_<waktu>_cam<id>_MERGE_<n>f.dng`.
+- Saklar di panel Bracket: **Merge otomatis** dan **Simpan frame asli** (minimal satu aktif). Tombol **Gabungkan bracket terakhir** menggabungkan
+  frame bracket terakhir yang masih di memori (hilang bila aplikasi ditutup atau bracket baru dimulai).
+- Alur: black level per posisi 2x2 -> demosaic EA -> alignment ECC affine terhadap frame tengah -> bobot validitas x waktu eksposur (dari
+  SENSOR_EXPOSURE_TIME) -> rata-rata linear. Frame tergelap jadi cadangan di piksel yang jenuh di semua frame. Alignment memakai terjemahan
+  resolusi penuh (bug skala 1/2 di skrip Python lama sudah dikoreksi di sini).
+- Matriks warna: OnePlus 8 (IN2019) ultrawide memakai hasil kalibrasi layar v2; perangkat lain memakai ColorMatrix1 dari HAL.
+- Wajib: OpenCV termuat (`OpenCVLoader.initLocal()`); bila gagal, merge dinonaktifkan dan frame asli selalu disimpan.
+- HP tanpa RAW (jalur YUV/JPEG) belum didukung: menyusul v0.16.

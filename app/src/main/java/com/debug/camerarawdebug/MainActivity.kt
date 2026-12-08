@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import org.opencv.android.OpenCVLoader
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
@@ -80,7 +81,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.14.1"
+        const val APP_VERSION = "v0.15"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -201,6 +202,7 @@ class MainActivity : Activity() {
         log("Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
         log("Build: ${Build.DISPLAY}")
         log("Log internal: ${logFile?.absolutePath}")
+        log("OpenCV (merge di aplikasi): ${if (cvReady) "siap" else "GAGAL dimuat; merge nonaktif, frame asli selalu disimpan"}")
     }
 
     override fun onResume() {
@@ -284,6 +286,7 @@ class MainActivity : Activity() {
         proPanel = findViewById(R.id.proPanel)
         statusView = findViewById(R.id.statusView)
         logView = findViewById(R.id.logView)
+        cvReady = try { OpenCVLoader.initLocal() } catch (t: Throwable) { false }
         scroll = findViewById(R.id.logScroll)
         proLogPanel = findViewById(R.id.proLogPanel)
         proLogView = findViewById(R.id.proLogView)
@@ -1086,7 +1089,8 @@ class MainActivity : Activity() {
      * RAW10: deteksi layout buffer yang sebenarnya (v0.11). Bila HAL mengisi frame yang lebih kecil dari yang
      * diumumkan (mis. 3200x2400 di dalam buffer 4656x3496), DNG ditulis dengan ukuran sebenarnya lewat BayerDngWriter.
      */
-    private fun processRaw10(image: Image, chars: CameraCharacteristics, meta: CaptureResult, base: String, analyze: Boolean = true) {
+    private fun processRaw10(image: Image, chars: CameraCharacteristics, meta: CaptureResult, base: String, analyze: Boolean = true,
+                             collect: Boolean = false, saveFile: Boolean = true) {
         val plane = image.planes[0]
         val srcBuf = plane.buffer.duplicate()
         srcBuf.rewind()
@@ -1098,6 +1102,33 @@ class MainActivity : Activity() {
         val lay = Raw10Layout.detect(data, plane.rowStride, image.width, image.height, sizes)
         log(lay.describe())
         if (analyze) log(analyzeColumns(image, base, lay))
+        if (collect) {
+            try {
+                val cmI = colorMatrixOf(chars)
+                val nvI = neutralOf(meta)
+                val frame = BracketMerger.Frame(
+                    Raw10Layout.unpack(data, lay), lay.width, lay.height,
+                    blackLevelsOf(chars, meta),
+                    chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023,
+                    chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0,
+                    meta.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
+                    meta.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                    nvI?.let { a -> DoubleArray(3) { a[2 * it].toDouble() / a[2 * it + 1] } },
+                    cmI?.let { a -> DoubleArray(9) { a[2 * it].toDouble() / a[2 * it + 1] } },
+                    chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 21,
+                    exifOrientationOf(chars)
+                )
+                synchronized(bracketFrames) { bracketFrames.add(frame) }
+                log("Frame bracket disimpan di memori untuk merge (${bracketFrames.size} frame)")
+            } catch (t: Throwable) {
+                logE("simpan frame bracket ke memori", t)
+            }
+        }
+        if (!saveFile) {
+            log("Frame tidak ditulis ke file (pengaturan 'Simpan frame asli' mati)")
+            playSavedSound(true)
+            return
+        }
         val uri = saveToDownloads("$base.dng", "image/x-adobe-dng") { os ->
             if (lay.nominal) {
                 val dng = DngCreator(chars, meta)
@@ -1934,7 +1965,8 @@ class MainActivity : Activity() {
                         val base = "PRO_RAW10_${APP_VERSION}_${stamp}_cam${tag}${brTag}_iso${iso}_${expMs}ms_${expUs}us"
                         val physResult: CaptureResult =
                             cand.physicalId?.let { result.physicalCameraResults[it] } ?: result
-                        processRaw10(image, cand.chars, physResult, base, analyze = false)
+                        processRaw10(image, cand.chars, physResult, base, analyze = false,
+                            collect = bracketFrame, saveFile = (!bracketFrame || brKeepFrames || !cvReady))
                         return@execute
                     } else if (fmt == ImageFormat.JPEG) {
                         name = "PRO_${APP_VERSION}_${stamp}_cam$tag.jpg"
@@ -2018,6 +2050,16 @@ class MainActivity : Activity() {
     private var bracketStamp = ""
     private val bracketRecs = ArrayList<BracketRec>()
 
+    // ---- Merge di aplikasi (v0.15) ----
+    private var brMergeAuto = true
+    private var brKeepFrames = true
+    private var cvReady = false
+    private val bracketFrames = ArrayList<BracketMerger.Frame>()     // frame bracket terakhir (urutan ambil; indeks 0 = frame tengah)
+    @Volatile private var mergeRunning = false
+    private var lastBracketStamp = ""
+    private var lastBracketTag = ""
+    private var lastBracketCalib = false
+
     private val bracketSettleTimeout = Runnable { bracketShoot("batas waktu AE") }
     private val bracketFrameTimeout = Runnable { bracketEnd("frame tidak selesai dalam batas waktu") }
 
@@ -2031,6 +2073,7 @@ class MainActivity : Activity() {
         runOnUiThread {
             btnProBracket.isEnabled = enabled
             btnProCapture.isEnabled = enabled
+            if (::tvBrPlan.isInitialized) findViewById<Button>(R.id.btnBrMerge).isEnabled = enabled
         }
     }
 
@@ -2133,6 +2176,27 @@ class MainActivity : Activity() {
         spBrStep = findViewById(R.id.spBrStep)
         spBrWarn = findViewById(R.id.spBrWarn)
         tvBrPlan = findViewById(R.id.tvBrPlan)
+        val swMerge = findViewById<Switch>(R.id.swBrMerge)
+        val swKeep = findViewById<Switch>(R.id.swBrKeep)
+        swMerge.isChecked = brMergeAuto
+        swKeep.isChecked = brKeepFrames
+        swMerge.setOnCheckedChangeListener { _, on ->
+            brMergeAuto = on
+            if (!on && !brKeepFrames) {
+                brKeepFrames = true
+                swKeep.isChecked = true
+                toastLong("Minimal satu harus aktif: 'Simpan frame asli' dinyalakan")
+            }
+        }
+        swKeep.setOnCheckedChangeListener { _, on ->
+            brKeepFrames = on
+            if (!on && !brMergeAuto) {
+                brMergeAuto = true
+                swMerge.isChecked = true
+                toastLong("Minimal satu harus aktif: 'Merge otomatis' dinyalakan")
+            }
+        }
+        findViewById<Button>(R.id.btnBrMerge).setOnClickListener { startMerge(false) }
 
         fun fill(sp: Spinner, labels: List<String>, sel: Int, onPick: (Int) -> Unit) {
             val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
@@ -2211,6 +2275,10 @@ class MainActivity : Activity() {
             log("Bracket masih berjalan")
             return
         }
+        if (mergeRunning) {
+            toastLong("Merge masih berjalan, tunggu selesai")
+            return
+        }
         if (device == null || session == null || reader == null) {
             log("Bracket: kamera/sesi belum siap")
             return
@@ -2254,8 +2322,13 @@ class MainActivity : Activity() {
         bracketCenterExp = pro.exposureNs
         bracketIdx = 0
         bracketRecs.clear()
+        synchronized(bracketFrames) { bracketFrames.clear() }
         bracketRemaining = 0
         bracketStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        lastBracketStamp = bracketStamp
+        lastBracketTag = candidates[selectedIndex].let { it.physicalId ?: it.logicalId }
+        lastBracketCalib = (Build.MODEL == "IN2019" && lastBracketTag == "0")
+        if (!cvReady && !brKeepFrames) toastLong("OpenCV tidak termuat: merge tidak tersedia, frame asli tetap disimpan")
         bracketRunning = true
         bracketWaitAe = false
         setBracketButtons(false)
@@ -2407,8 +2480,67 @@ class MainActivity : Activity() {
         }
         log(sb.toString().trimEnd())
         saveLogToDownloads()
-        if (reason == null) toastLong("Bracket selesai: ${bracketRecs.size} DNG tersimpan")
-        else toastLong("Bracket dibatalkan: $reason")
+        if (reason == null) {
+            toastLong(if (brKeepFrames || !cvReady) "Bracket selesai: ${bracketRecs.size} DNG tersimpan" else "Bracket selesai: ${bracketRecs.size} frame diambil")
+        } else {
+            toastLong("Bracket dibatalkan: $reason")
+        }
+        if (reason == null && brMergeAuto && cvReady) startMerge(true)
+    }
+
+    /** Merge frame bracket terakhir (dari memori) menjadi satu DNG linear 16-bit. Aman dipanggil dari thread mana pun. */
+    private fun startMerge(auto: Boolean) {
+        if (mergeRunning) {
+            toastLong("Merge masih berjalan")
+            return
+        }
+        if (!cvReady) {
+            toastLong("OpenCV tidak termuat; merge tidak tersedia")
+            return
+        }
+        val frames = synchronized(bracketFrames) { ArrayList(bracketFrames) }
+        if (frames.size < 2) {
+            toastLong("Belum ada bracket untuk digabung (minimal 2 frame di memori)")
+            return
+        }
+        mergeRunning = true
+        setBracketButtons(false)
+        val stamp = lastBracketStamp
+        val tag = lastBracketTag
+        val useCalib = lastBracketCalib
+        Thread({
+            val t0 = System.currentTimeMillis()
+            try {
+                val name = "PRO_${APP_VERSION}_${stamp}_cam${tag}_MERGE_${frames.size}f.dng"
+                log("=== MERGE ${if (auto) "otomatis" else "manual"} mulai: ${frames.size} frame -> $name ===")
+                var res: BracketMerger.Result? = null
+                val uri = saveToDownloads(name, "image/x-adobe-dng") { os ->
+                    res = BracketMerger.merge(
+                        frames, if (useCalib) BracketMerger.CALIB_M_V2 else null,
+                        Build.MANUFACTURER, Build.MODEL, "CameraRawDebug $APP_VERSION merge ${frames.size}f", os
+                    ) { msg -> log("  merge: $msg") }
+                }
+                val r = res
+                val sec = (System.currentTimeMillis() - t0) / 1000.0
+                if (r != null && r.ok) {
+                    log("=== MERGE selesai (${f1(sec)} s): $OUT_DIR$name ($uri) | ${r.message} ===")
+                    toastLong("Merge selesai (${f1(sec)} s): $name")
+                    playSavedSound(true)
+                } else {
+                    log("=== MERGE gagal: ${r?.message ?: "tanpa hasil"} ===")
+                    toastLong("Merge gagal: ${r?.message ?: "tanpa hasil"}")
+                    playSavedSound(false)
+                }
+            } catch (t: Throwable) {
+                logE("merge", t)
+                toastLong("Merge gagal: ${t.javaClass.simpleName}. Lihat log")
+                playSavedSound(false)
+            } finally {
+                mergeRunning = false
+                setBracketButtons(true)
+                saveLogToDownloads()
+            }
+        }, "bracket-merge").start()
     }
 
     // =====================================================================

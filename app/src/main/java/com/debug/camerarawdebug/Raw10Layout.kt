@@ -142,4 +142,27 @@ object Raw10Layout {
         }
         return if (cnt == 0) Double.MAX_VALUE else sum.toDouble() / cnt
     }
+
+    /** RAW10 terpak -> ShortArray (lebar x tinggi, nilai 0..1023), baris demi baris. Dipakai merge di aplikasi (v0.15). */
+    fun unpack(data: ByteArray, lay: Layout): ShortArray {
+        val w = lay.width
+        val h = lay.height
+        require(w % 4 == 0) { "Lebar RAW10 harus kelipatan 4" }
+        require(lay.stride.toLong() * h <= data.size) { "Data lebih pendek dari layout" }
+        val out = ShortArray(w * h)
+        var o = 0
+        for (y in 0 until h) {
+            val rb = y * lay.stride
+            var x = 0
+            while (x < w) {
+                val b = rb + (x / 4) * 5
+                val lsb = data[b + 4].toInt() and 0xFF
+                for (k in 0 until 4) {
+                    out[o++] = (((data[b + k].toInt() and 0xFF) shl 2) or ((lsb shr (2 * k)) and 3)).toShort()
+                }
+                x += 4
+            }
+        }
+        return out
+    }
 }
