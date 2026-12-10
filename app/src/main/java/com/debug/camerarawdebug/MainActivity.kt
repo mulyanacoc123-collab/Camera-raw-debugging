@@ -6,6 +6,7 @@ import android.content.ContentUris
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Intent
 import android.content.Context
 import android.content.pm.PackageManager
 import org.opencv.android.OpenCVLoader
@@ -81,7 +82,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.15"
+        const val APP_VERSION = "v0.16"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -1154,6 +1155,7 @@ class MainActivity : Activity() {
                 BayerDngWriter.writeRaw10(os, data, lay, m)
             }
         }
+        if (!lay.nominal) DevelopSession.lastDngUri = uri   // editor hanya membaca DNG buatan BayerDngWriter
         log("DNG tersimpan: $OUT_DIR$base.dng ${lay.width}x${lay.height} ($uri)" +
             (if (lay.nominal) "" else " [layout dikoreksi; tanpa lens-shading/opcode DngCreator]"))
         runOnUiThread { Toast.makeText(this, "DNG tersimpan: $base.dng", Toast.LENGTH_LONG).show() }
@@ -2197,6 +2199,7 @@ class MainActivity : Activity() {
             }
         }
         findViewById<Button>(R.id.btnBrMerge).setOnClickListener { startMerge(false) }
+        findViewById<Button>(R.id.btnOpenEditor).setOnClickListener { startActivity(Intent(this, DevelopActivity::class.java)) }
 
         fun fill(sp: Spinner, labels: List<String>, sel: Int, onPick: (Int) -> Unit) {
             val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
@@ -2523,6 +2526,7 @@ class MainActivity : Activity() {
                 val r = res
                 val sec = (System.currentTimeMillis() - t0) / 1000.0
                 if (r != null && r.ok) {
+                    DevelopSession.lastMergeUri = uri
                     log("=== MERGE selesai (${f1(sec)} s): $OUT_DIR$name ($uri) | ${r.message} ===")
                     toastLong("Merge selesai (${f1(sec)} s): $name")
                     playSavedSound(true)

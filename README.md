@@ -1,4 +1,4 @@
-# Camera RAW Debug v0.15
+# Camera RAW Debug v0.16
 
 Aplikasi Camera2 (Kotlin) untuk OnePlus 8 dengan dua menu (tombol di bagian atas layar):
 
@@ -56,3 +56,25 @@ Tombol **LOG** di baris bawah menu Pro membuka panel log. Tombol: **Salin semua*
 - Matriks warna: OnePlus 8 (IN2019) ultrawide memakai hasil kalibrasi layar v2; perangkat lain memakai ColorMatrix1 dari HAL.
 - Wajib: OpenCV termuat (`OpenCVLoader.initLocal()`); bila gagal, merge dinonaktifkan dan frame asli selalu disimpan.
 - HP tanpa RAW (jalur YUV/JPEG) belum didukung: menyusul v0.16.
+
+## v0.16: Editor foto (slider selengkap Lightroom/GCam) + preset
+
+Tombol **Buka editor foto** di panel Bracket membuka `DevelopActivity`. Sumber: hasil merge terakhir, DNG terakhir (satu frame buatan aplikasi),
+atau berkas DNG buatan aplikasi lewat pemilih file (DNG linear 16-bit hasil merge atau DNG Bayer RAW10 tanpa kompresi).
+
+Slider (long-press label = kembalikan ke bawaan; tanda `*` = sudah diubah):
+- **Cahaya**: eksposur (relatif terhadap EV otomatis), midtone, kontras, highlight, bayangan, putih, hitam, kompresi rentang HDR, dehaze.
+  Highlight/bayangan/putih/hitam bekerja di lapisan basis (domain log) menurut zona kecerahan, sehingga +-100 berarti perubahan besar (sampai +-2,5 EV).
+- **Presence**: tekstur (detail halus) dan clarity (kontras tengah).
+- **Warna**: suhu, tint, vibrance (melindungi kulit), saturasi, redam warna di bayangan, netralkan warna highlight.
+- **HSL** per 8 pita warna (hue, saturasi, luminans) dan **Color grading** (bayangan/midtone/highlight + keseimbangan), di ruang OKLab.
+- **Detail**: penajaman (jumlah, radius, detail halus, masking tepi), derau luma, derau warna (guided filter, dipandu luma), jaga tepi warna.
+- **Efek**: vinyet (+kelembutan), grain. **Gaya**: kurva tone (Galeri OnePlus, Netral, Kontras, Cerah), kualitas JPEG, ukuran ekspor.
+
+Preset: bawaan (Bawaan, Netral, Pop daun dan langit, HDR kuat, Malam bersih, Kontras tinggi, Hitam putih) + preset sendiri (**Simpan/Hapus**),
+**Ekspor** ke `Download/CameraRawDebug/presets/<nama>.json` dan **Impor** dari berkas JSON. Berkas bertanda `format: CameraRawDebug-preset`;
+kunci yang tidak dikenal diabaikan dan nilai dijepit ke rentangnya.
+
+Keluaran: `EDIT_<sumber>_<waktu>.jpg` (8-bit, dither) atau `.png` (16-bit) di `Download/CameraRawDebug/`.
+Preview memakai sisi terpanjang 900 px; ekspor memakai resolusi penuh (atau 75/50/25%).
+Mesin diporting dari referensi Python `develop_ref.py`. DNG satu frame dari jalur DngCreator (perangkat dengan buffer RAW nominal) belum bisa dibuka di editor.

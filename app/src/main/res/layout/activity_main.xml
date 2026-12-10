@@ -473,6 +473,13 @@
                     android:layout_height="wrap_content"
                     android:text="Gabungkan bracket terakhir (dari memori)"
                     android:textAllCaps="false" />
+
+                <Button
+                    android:id="@+id/btnOpenEditor"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Buka editor foto (slider, preset)"
+                    android:textAllCaps="false" />
             </LinearLayout>
         </ScrollView>
 

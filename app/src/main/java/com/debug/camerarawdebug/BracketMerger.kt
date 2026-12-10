@@ -51,7 +51,7 @@ object BracketMerger {
         -0.0176311701, -0.3473141129, 1.3649452829
     )
 
-    private val XYZ2SRGB = doubleArrayOf(
+    internal val XYZ2SRGB = doubleArrayOf(
         3.2404542, -1.5371385, -0.4985314,
         -0.9692660, 1.8760108, 0.0415560,
         0.0556434, -0.2040259, 1.0572252
@@ -62,7 +62,7 @@ object BracketMerger {
         return t * t * (3f - 2f * t)
     }
 
-    private fun matMul(a: DoubleArray, b: DoubleArray): DoubleArray {
+    internal fun matMul(a: DoubleArray, b: DoubleArray): DoubleArray {
         val r = DoubleArray(9)
         for (i in 0 until 3) for (j in 0 until 3) {
             var s = 0.0
@@ -72,7 +72,7 @@ object BracketMerger {
         return r
     }
 
-    private fun matInv(m: DoubleArray): DoubleArray {
+    internal fun matInv(m: DoubleArray): DoubleArray {
         val a = m[0]; val b = m[1]; val c = m[2]
         val d = m[3]; val e = m[4]; val f = m[5]
         val g = m[6]; val h = m[7]; val i = m[8]
