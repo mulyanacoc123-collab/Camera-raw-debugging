@@ -1,9 +1,12 @@
-# Build APK lewat GitHub Actions (tanpa Codespaces). Jalan otomatis setiap push ke main, atau manual dari tab Actions.
+# Build APK lewat GitHub Actions. Jalan setiap push ke main (kecuali perubahan di folder update/,
+# yang ditangani pasang.yml), atau manual dari tab Actions.
 name: Build APK
 on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore:
+      - 'update/**'
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,7 +18,6 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      # Android SDK sudah terpasang di runner (ANDROID_HOME). Cukup terima lisensi & pastikan paket ada.
       - name: Siapkan Android SDK
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
@@ -33,7 +35,16 @@ jobs:
 
       - run: gradle assembleDebug --no-daemon --stacktrace
 
+      - name: Beri nama APK sesuai versi
+        id: apk
+        run: |
+          VER="$(grep -oP 'versionName "\K[^"]+' app/build.gradle)"
+          mkdir -p apk_out
+          cp app/build/outputs/apk/debug/app-debug.apk "apk_out/CameraRawDebug-v${VER}.apk"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: CameraRawDebug-v0.16-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: CameraRawDebug-v${{ steps.apk.outputs.ver }}-debug-apk
+          path: apk_out/*.apk
+          
