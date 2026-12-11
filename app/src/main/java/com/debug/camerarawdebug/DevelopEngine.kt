@@ -757,6 +757,7 @@ object DevelopEngine {
         val rgb = Mat()
         Imgproc.cvtColor(merged, rgb, Imgproc.COLOR_YCrCb2RGB)
         merged.release()
+        // Scalar(1.0) saja = (1,0,0,0): pada Mat 3 kanal itu menjepit G dan B ke 0 (penyebab hasil merah di v0.16)
         Core.max(rgb, Scalar(0.0, 0.0, 0.0), rgb)
         Core.min(rgb, Scalar(1.0, 1.0, 1.0), rgb)
         return rgb

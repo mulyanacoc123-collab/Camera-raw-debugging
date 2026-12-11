@@ -6,16 +6,23 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.text.InputType
+import android.view.Gravity
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,6 +40,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Editor foto (v0.16): membuka DNG hasil merge atau DNG satu frame buatan aplikasi, lalu memproses dengan slider
@@ -62,6 +70,20 @@ class DevelopActivity : Activity() {
     private lateinit var tvStatus: TextView
     private lateinit var spPreset: Spinner
     private lateinit var btnBefore: Button
+    private lateinit var btnRes: Button
+    private lateinit var tvZoom: TextView
+    private lateinit var scaleDet: ScaleGestureDetector
+    private lateinit var gestDet: GestureDetector
+
+    // v0.16.2: zoom pratinjau. zoom = kelipatan dari "pas layar"; (zcx, zcy) = titik tengah tampilan pada gambar (0..1).
+    private val previewSizes = intArrayOf(900, 1600, 2400)
+    private var previewIdx = 0
+    private var zoom = 1f
+    private var zcx = 0.5f
+    private var zcy = 0.5f
+    private var bmpW = 0
+    private var bmpH = 0
+    @Volatile private var srcLong = 0
 
     private val exec = Executors.newSingleThreadExecutor()
     private val renderLock = Any()
@@ -143,15 +165,55 @@ class DevelopActivity : Activity() {
         root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
 
         iv = ImageView(this)
-        iv.scaleType = ImageView.ScaleType.FIT_CENTER
+        iv.scaleType = ImageView.ScaleType.MATRIX
         iv.setBackgroundColor(0xFF000000.toInt())
-        root.addView(iv, LinearLayout.LayoutParams(MATCH, (resources.displayMetrics.heightPixels * 0.36f).toInt()))
+        setupZoomGestures()
+        iv.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyZoom() }
+
+        val frame = FrameLayout(this)
+        frame.addView(iv, FrameLayout.LayoutParams(MATCH, MATCH))
+        fun smallBtn(text: String, onClick: () -> Unit): Button {
+            val b = Button(this)
+            b.text = text
+            b.isAllCaps = false
+            b.textSize = 10f
+            b.minHeight = 0
+            b.minimumHeight = 0
+            b.setPadding(dp(8), dp(2), dp(8), dp(2))
+            b.alpha = 0.85f
+            b.setOnClickListener { onClick() }
+            return b
+        }
+        val ov = LinearLayout(this)
+        ov.orientation = LinearLayout.HORIZONTAL
+        btnRes = smallBtn("Pratinjau ${previewSizes[previewIdx]}") { cyclePreviewSize() }
+        val btnFit = smallBtn("Pas layar") {
+            zoom = 1f
+            zcx = 0.5f
+            zcy = 0.5f
+            applyZoom()
+        }
+        tvZoom = TextView(this)
+        tvZoom.textSize = 11f
+        tvZoom.setTextColor(0xFFFFFFFF.toInt())
+        tvZoom.setBackgroundColor(0x99000000.toInt())
+        tvZoom.gravity = Gravity.CENTER_VERTICAL
+        ov.addView(btnRes, LinearLayout.LayoutParams(WRAP, dp(32)))
+        ov.addView(btnFit, LinearLayout.LayoutParams(WRAP, dp(32)))
+        ov.addView(tvZoom, LinearLayout.LayoutParams(WRAP, dp(32)))
+        frame.addView(ov, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START))
+        // pratinjau = separuh tinggi layar yang tersisa, separuh lainnya untuk preset + slider
+        root.addView(frame, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         tvStatus = TextView(this)
         tvStatus.textSize = 10f
         tvStatus.setTextColor(0xFFAAAAAA.toInt())
         tvStatus.setPadding(dp(6), dp(2), dp(6), dp(2))
         root.addView(tvStatus, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val lower = LinearLayout(this)
+        lower.orientation = LinearLayout.VERTICAL
+        root.addView(lower, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         val pr = row()
         spPreset = Spinner(this)
@@ -160,7 +222,7 @@ class DevelopActivity : Activity() {
         addBtn(pr, "Hapus") { deletePreset() }
         addBtn(pr, "Ekspor") { exportPresetDialog() }
         addBtn(pr, "Impor") { importPreset() }
-        root.addView(pr, LinearLayout.LayoutParams(MATCH, WRAP))
+        lower.addView(pr, LinearLayout.LayoutParams(MATCH, WRAP))
         spPreset.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (position <= 0) return
@@ -178,13 +240,114 @@ class DevelopActivity : Activity() {
         panel.setPadding(dp(8), dp(4), dp(8), dp(16))
         buildSliders(panel)
         scroll.addView(panel, ViewGroup.LayoutParams(MATCH, WRAP))
-        root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        lower.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         val bt = row()
         addBtn(bt, "Simpan JPEG") { exportImage(false) }
         addBtn(bt, "Simpan PNG 16-bit") { exportImage(true) }
         root.addView(bt, LinearLayout.LayoutParams(MATCH, WRAP))
         setContentView(root)
+    }
+
+    // ------------------------------------------------------------------ zoom
+
+    private fun setupZoomGestures() {
+        scaleDet = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                zoomAbout(detector.focusX, detector.focusY, zoom * detector.scaleFactor)
+                return true
+            }
+        })
+        gestDet = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+                if (scaleDet.isInProgress) return true
+                val s = fitScale() * zoom
+                if (s <= 0f || bmpW <= 0 || bmpH <= 0) return true
+                zcx += distanceX / (s * bmpW)
+                zcy += distanceY / (s * bmpH)
+                applyZoom()
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                zoomAbout(e.x, e.y, if (zoom > 1.5f) 1f else 4f)
+                return true
+            }
+        })
+        iv.setOnTouchListener { _, ev ->
+            scaleDet.onTouchEvent(ev)
+            gestDet.onTouchEvent(ev)
+            true
+        }
+    }
+
+    private fun fitScale(): Float {
+        if (bmpW <= 0 || bmpH <= 0 || iv.width <= 0 || iv.height <= 0) return 0f
+        return min(iv.width.toFloat() / bmpW, iv.height.toFloat() / bmpH)
+    }
+
+    /** Ubah zoom dengan titik (fx, fy) di layar tetap berada di atas titik gambar yang sama. */
+    private fun zoomAbout(fx: Float, fy: Float, newZoom: Float) {
+        val fit = fitScale()
+        if (fit <= 0f) return
+        val z2 = newZoom.coerceIn(1f, 12f)
+        val s1 = fit * zoom
+        val s2 = fit * z2
+        val vw = iv.width.toFloat()
+        val vh = iv.height.toFloat()
+        val ix = zcx * bmpW + (fx - vw / 2f) / s1
+        val iy = zcy * bmpH + (fy - vh / 2f) / s1
+        zcx = (ix - (fx - vw / 2f) / s2) / bmpW
+        zcy = (iy - (fy - vh / 2f) / s2) / bmpH
+        zoom = z2
+        applyZoom()
+    }
+
+    private fun applyZoom() {
+        val fit = fitScale()
+        if (fit <= 0f) return
+        val s = fit * zoom
+        val vw = iv.width.toFloat()
+        val vh = iv.height.toFloat()
+        val hw = vw / (2f * s * bmpW)
+        val hh = vh / (2f * s * bmpH)
+        zcx = if (hw >= 0.5f) 0.5f else zcx.coerceIn(hw, 1f - hw)
+        zcy = if (hh >= 0.5f) 0.5f else zcy.coerceIn(hh, 1f - hh)
+        val m = Matrix()
+        m.setScale(s, s)
+        m.postTranslate(vw / 2f - zcx * bmpW * s, vh / 2f - zcy * bmpH * s)
+        iv.imageMatrix = m
+        val d = iv.drawable
+        if (d is BitmapDrawable) d.paint.isFilterBitmap = s < 1.5f   // zoom besar: piksel apa adanya, bukan dihaluskan
+        iv.invalidate()
+        val sl = srcLong
+        val pct = if (sl > 0) s * max(bmpW, bmpH) / sl * 100f else 0f
+        tvZoom.text = String.format(Locale.US, " %.1fx | %.0f%% dari sumber ", zoom, pct)
+    }
+
+    private fun cyclePreviewSize() {
+        if (source == null) {
+            toast("Belum ada foto dimuat")
+            return
+        }
+        previewIdx = (previewIdx + 1) % previewSizes.size
+        val n = previewSizes[previewIdx]
+        btnRes.text = "Pratinjau $n"
+        status("Menyiapkan pratinjau $n px ...")
+        exec.execute {
+            try {
+                val src = source ?: return@execute
+                val cam = DevelopEngine.prepare(src, n)
+                val old = previewCam
+                previewCam = cam
+                old?.release()
+                renderOnce()
+            } catch (t: Throwable) {
+                status("Gagal menyiapkan pratinjau: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
     }
 
     private fun fmt(d: ParamDef, v: Float): String {
@@ -338,12 +501,18 @@ class DevelopActivity : Activity() {
                 val tiny = DevelopEngine.prepare(src, 400)
                 val ae = DevelopEngine.autoEv(tiny, src)
                 tiny.release()
-                val cam = DevelopEngine.prepare(src, 900)
+                val cam = DevelopEngine.prepare(src, previewSizes[previewIdx])
                 val oldCam = previewCam
                 val oldSrc = source
                 source = src
                 previewCam = cam
                 autoEv = ae
+                srcLong = max(src.cam16.cols(), src.cam16.rows())
+                runOnUiThread {
+                    zoom = 1f
+                    zcx = 0.5f
+                    zcy = 0.5f
+                }
                 oldCam?.release()
                 oldSrc?.cam16?.release()
                 status("$label dimuat: ${src.cam16.cols()}x${src.cam16.rows()}, EV otomatis ${String.format(Locale.US, "%+.2f", ae)}")
@@ -423,6 +592,9 @@ class DevelopActivity : Activity() {
                 val ms = System.currentTimeMillis() - t0
                 runOnUiThread {
                     iv.setImageBitmap(bmp)
+                    bmpW = bmp.width
+                    bmpH = bmp.height
+                    applyZoom()
                     tvStatus.text = "${src.label} | preview ${bmp.width}x${bmp.height} | ${ms} ms | EV otomatis ${String.format(Locale.US, "%+.2f", autoEv)}" +
                         (if (showBefore) " | (menampilkan pengaturan bawaan)" else "")
                 }
