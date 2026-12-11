@@ -757,8 +757,8 @@ object DevelopEngine {
         val rgb = Mat()
         Imgproc.cvtColor(merged, rgb, Imgproc.COLOR_YCrCb2RGB)
         merged.release()
-        Core.max(rgb, Scalar(0.0), rgb)
-        Core.min(rgb, Scalar(1.0), rgb)
+        Core.max(rgb, Scalar(0.0, 0.0, 0.0), rgb)
+        Core.min(rgb, Scalar(1.0, 1.0, 1.0), rgb)
         return rgb
     }
 
