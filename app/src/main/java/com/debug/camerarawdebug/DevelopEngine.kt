@@ -48,7 +48,9 @@ object DevelopEngine {
         val neutral: DoubleArray,   // AsShotNeutral
         val m: DoubleArray,         // kamera ternormalisasi netral -> sRGB linear (3x3)
         val orientation: Int,
-        val label: String
+        val label: String,
+        val camResp: FloatArray? = null,   // kurva respons kamera (3x256 radiance relatif) dari merge YUV
+        val camKn: Double = 0.0            // nilai DNG per satuan radiance (radiance 1,0 = nilai piksel 128 di frame tengah)
     )
 
     // ---------------------------------------------------------------- utilitas
@@ -161,6 +163,49 @@ object DevelopEngine {
         return t
     }
 
+    // ---- gaya "Kurva kamera" (file hasil merge YUV) ----
+    private const val CAM_MID = 0.2          // abu-abu tengah (nilai piksel 128 di frame tengah) pada domain linear editor
+    private const val CAM_GAIN = 5f          // 1 / CAM_MID: domain editor -> radiance relatif
+    private const val CAM_XMAX = 6f          // batas tabel kurva (radiance relatif)
+
+    private fun camShoulder(v: Float): Float {
+        val x = if (v < 1e-7f) 1e-7f else v
+        return if (x < 0.6f) x else 0.6f + 0.4f * (1f - exp(-(x - 0.6f) / 0.4f))
+    }
+
+    private fun camLut(t: FloatArray, x: Float): Float {
+        val f = (x / CAM_XMAX).coerceIn(0f, 1f) * 4096f
+        val i = min(f.toInt(), 4095)
+        val fr = f - i
+        return t[i] * (1f - fr) + t[i + 1] * fr
+    }
+
+    /** Radiance relatif (0..CAM_XMAX) -> nilai terenkode 0..1, per kanal, dari tabel respons 256 titik. */
+    private fun buildCamLuts(resp: FloatArray): Array<FloatArray> = Array(3) { c ->
+        val xs = DoubleArray(257)
+        xs[0] = 0.0
+        var prev = 0.0
+        for (v in 0..255) {
+            var r = resp[c * 256 + v].toDouble()
+            if (!(r > prev)) r = prev + 1e-6
+            xs[v + 1] = r
+            prev = r
+        }
+        val t = FloatArray(4097)
+        var j = 0
+        for (i in 0..4096) {
+            val x = i / 4096.0 * CAM_XMAX
+            while (j < 256 && x >= xs[j + 1]) j++
+            val e = if (j >= 256) 1.0 else {
+                val e0 = if (j == 0) 0.0 else (j - 1) / 255.0
+                val e1 = j / 255.0
+                e0 + (e1 - e0) * ((x - xs[j]) / (xs[j + 1] - xs[j]))
+            }
+            t[i] = e.coerceIn(0.0, 1.0).toFloat()
+        }
+        t
+    }
+
     private fun lut(t: FloatArray, x: Float, n: Int): Float {
         val f = x.coerceIn(0f, 1f) * n
         val i = min(f.toInt(), n - 1)
@@ -240,7 +285,10 @@ object DevelopEngine {
         fun g(k: String): Float = p[k] ?: DevelopParams.byKey.getValue(k).def
 
         // 1. WB + matriks warna + eksposur
-        val ev = autoEv + g("exposure")
+        // gaya "Kurva kamera": eksposur dasar = eksposur frame tengah (abu-abu tengah -> 0,2 linear), bukan EV otomatis
+        val camStyle = g("style").toInt() == 4 && src.camResp != null && src.camKn > 0.0
+        val evBase = if (camStyle) (Math.log(CAM_MID / src.camKn) / LN2).toFloat() else autoEv
+        val ev = evBase + g("exposure")
         val t = g("temp") / 100f
         val ti = g("tint") / 100f
         val ug = doubleArrayOf(2.0.pow(0.8 * t), 2.0.pow(-0.5 * ti), 2.0.pow(-0.8 * t))
@@ -365,7 +413,7 @@ object DevelopEngine {
         blurS.release()
 
         // 3. bahu highlight + kurva gaya + warna
-        val enc = colorStage(lin, w, h, p)
+        val enc = colorStage(lin, w, h, p, if (camStyle) buildCamLuts(src.camResp!!) else null)
         lin.release()
 
         // 4. detail
@@ -459,9 +507,10 @@ object DevelopEngine {
 
     private fun cbrtF(x: Float): Float = Math.cbrt(x.toDouble()).toFloat()
 
-    private fun colorStage(lin: Mat, w: Int, h: Int, p: Map<String, Float>): Mat {
+    private fun colorStage(lin: Mat, w: Int, h: Int, p: Map<String, Float>, cam: Array<FloatArray>?): Mat {
         fun g(k: String): Float = p[k] ?: DevelopParams.byKey.getValue(k).def
-        val styleTable = buildStyleLut(g("style").toInt().coerceIn(0, 3))
+        val styleIdx = g("style").toInt()
+        val styleTable = buildStyleLut(if (styleIdx > 3) 0 else styleIdx.coerceIn(0, 3))
         val eotfLut = FloatArray(4097) { eotfF(it / 4096f) }
         val oetfLut = FloatArray(8193) { oetfF(it / 8192f) }
 
@@ -505,11 +554,18 @@ object DevelopEngine {
                 val b = px[3 * q + 2]
                 var y = 0.2126f * r + 0.7152f * gr + 0.0722f * b
                 if (y < 1e-7f) y = 1e-7f
-                val ysh = if (y < 0.6f) y else 0.6f + 0.4f * (1f - exp(-(y - 0.6f) / 0.4f))
-                val e = lut(styleTable, ysh, 4096)
-                val yt = lut(eotfLut, e, 4096)
-                val kk = yt / y
-                gamutMap(r * kk, gr * kk, b * kk, yt, tmp)
+                if (cam != null) {
+                    // kurva kamera per kanal: mengembalikan kontras dan saturasi render kamera yang hilang saat respons dilinearkan
+                    tmp[0] = lut(eotfLut, camLut(cam[0], camShoulder(r) * CAM_GAIN), 4096)
+                    tmp[1] = lut(eotfLut, camLut(cam[1], camShoulder(gr) * CAM_GAIN), 4096)
+                    tmp[2] = lut(eotfLut, camLut(cam[2], camShoulder(b) * CAM_GAIN), 4096)
+                } else {
+                    val ysh = if (y < 0.6f) y else 0.6f + 0.4f * (1f - exp(-(y - 0.6f) / 0.4f))
+                    val e = lut(styleTable, ysh, 4096)
+                    val yt = lut(eotfLut, e, 4096)
+                    val kk = yt / y
+                    gamutMap(r * kk, gr * kk, b * kk, yt, tmp)
+                }
 
                 // ke OKLab
                 val rr = max(tmp[0], 0f)

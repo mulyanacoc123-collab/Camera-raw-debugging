@@ -104,7 +104,21 @@ object MiniDng {
                 mat.put(y, 0, buf)
                 y += r
             }
-            return DevelopEngine.Source(mat, 1.0 / 65535.0, 0.0, neu, m, orientation, label)
+            // kurva respons kamera dari merge YUV (DNGPrivateData "CRV1"), bila ada
+            var camResp: FloatArray? = null
+            var camKn = 0.0
+            val pd = tags[50740]
+            if (pd != null && pd.type == 1 && pd.count >= 8 + 3 * 256 * 4) {
+                val pp = pos(pd)
+                if (pp >= 0 && pp + pd.count <= bytes.size && String(bytes, pp, 4, Charsets.US_ASCII) == "CRV1") {
+                    val kn = bb.getFloat(pp + 4).toDouble()
+                    if (kn > 0.0 && !kn.isNaN() && !kn.isInfinite()) {
+                        camKn = kn
+                        camResp = FloatArray(3 * 256) { bb.getFloat(pp + 8 + 4 * it) }
+                    }
+                }
+            }
+            return DevelopEngine.Source(mat, 1.0 / 65535.0, 0.0, neu, m, orientation, label, camResp, camKn)
         }
 
         if (photometric == 32803) {

@@ -23,7 +23,8 @@ object MergeDngWriter {
         val colorMatrix: DoubleArray,  // ColorMatrix1: 9 nilai (XYZ -> kamera), baris demi baris
         val neutral: DoubleArray,      // AsShotNeutral: 3 nilai (R,G,B)
         val illuminant: Int,           // kode EXIF LightSource (21 = D65)
-        val baselineExposureEv: Double
+        val baselineExposureEv: Double,
+        val privateData: ByteArray? = null   // DNGPrivateData (50740): kurva respons kamera untuk editor aplikasi; pembaca lain mengabaikannya
     )
 
     private class Entry(val tag: Int, val type: Int, val count: Int, val data: ByteArray)
@@ -91,6 +92,7 @@ object MergeDngWriter {
         e.add(Entry(50721, 10, 9, ints(cmND)))                         // ColorMatrix1 (SRATIONAL)
         e.add(Entry(50728, 5, 3, ints(nvND)))                          // AsShotNeutral (RATIONAL)
         e.add(Entry(50730, 10, 1, ints(beND)))                         // BaselineExposure (SRATIONAL)
+        if (p.privateData != null) e.add(Entry(50740, 1, p.privateData.size, p.privateData))   // DNGPrivateData
         e.add(Entry(50778, 3, 1, shorts(p.illuminant)))                // CalibrationIlluminant1
 
         val n = e.size

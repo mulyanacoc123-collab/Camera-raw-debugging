@@ -151,6 +151,21 @@ object YuvHdrMerger {
                 sb.append(" [$v] ${String.format("%.3f", rv[0])}/${String.format("%.3f", rv[1])}/${String.format("%.3f", rv[2])}")
             }
             log(sb.toString())
+            // kurva respons per kanal (radiance relatif untuk nilai piksel 0..255), dipaksa naik, untuk gaya "Kurva kamera" di editor
+            val camResp = FloatArray(3 * 256)
+            for (v in 0..255) {
+                resp.get(v, 0, rv)
+                for (c in 0 until 3) camResp[c * 256 + v] = rv[c]
+            }
+            for (c in 0 until 3) {
+                var prev = 0f
+                for (v in 0..255) {
+                    var x = camResp[c * 256 + v]
+                    if (!(x > prev)) x = prev * 1.0001f + 1e-6f
+                    camResp[c * 256 + v] = x
+                    prev = x
+                }
+            }
 
             log("menggabungkan menjadi radiance HDR")
             Photo.createMergeDebevec().process(aligned, hdr, times, resp)
@@ -205,9 +220,15 @@ object YuvHdrMerger {
             log("radiance maks=${String.format("%.3f", maxAll)}, p99.5 G = ${String.format("%.3f", p995Frac)} dari 16-bit, BaselineExposure ${String.format("%.2f", be)} EV")
 
             val neu = doubleArrayOf(1.0, 1.0, 1.0)
+            // data pribadi: "CRV1" + kn (nilai DNG per satuan radiance) + 3x256 radiance (R,G,B)
+            val kn = k / 65535f
+            val pd = ByteBuffer.allocate(8 + 3 * 256 * 4).order(ByteOrder.LITTLE_ENDIAN)
+            pd.put("CRV1".toByteArray(Charsets.US_ASCII))
+            pd.putFloat(kn)
+            for (x in camResp) pd.putFloat(x)
             val hdrBytes = MergeDngWriter.writeHeader(
                 os,
-                MergeDngWriter.Params(w, h, orientation, make, model, software, 65535, BracketMerger.XYZ2SRGB, neu, 21, be)
+                MergeDngWriter.Params(w, h, orientation, make, model, software, 65535, BracketMerger.XYZ2SRGB, neu, 21, be, pd.array())
             )
             log("header DNG $hdrBytes byte, menulis ${w}x$h RGB 16-bit (sRGB linear)")
 

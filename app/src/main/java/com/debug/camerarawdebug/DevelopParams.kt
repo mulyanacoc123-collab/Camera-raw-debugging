@@ -25,7 +25,7 @@ object DevelopParams {
         Triple("purple", "Ungu", 303f), Triple("magenta", "Magenta", 345f)
     )
 
-    val STYLE_OPTIONS = listOf("Galeri OnePlus (acuan)", "Netral (sRGB)", "Kontras (S kuat)", "Cerah (flagship)")
+    val STYLE_OPTIONS = listOf("Galeri OnePlus (acuan)", "Netral (sRGB)", "Kontras (S kuat)", "Cerah (flagship)", "Kurva kamera (file YUV)")
     val SCALE_OPTIONS = listOf("100%", "75%", "50%", "25%")
     val SCALE_VALUES = floatArrayOf(1.0f, 0.75f, 0.5f, 0.25f)
 
@@ -92,7 +92,7 @@ object DevelopParams {
         add("grain", "Grain", efek, 0f, 100f, 0f)
 
         val gaya = "Gaya & output"
-        add("style", "Gaya kurva tone", gaya, 0f, 3f, 0f, 1f, STYLE_OPTIONS)
+        add("style", "Gaya kurva tone", gaya, 0f, 4f, 0f, 1f, STYLE_OPTIONS)
         add("out_quality", "Kualitas JPEG", gaya, 50f, 100f, 95f)
         add("out_scale", "Ukuran ekspor", gaya, 0f, 3f, 0f, 1f, SCALE_OPTIONS)
         return l

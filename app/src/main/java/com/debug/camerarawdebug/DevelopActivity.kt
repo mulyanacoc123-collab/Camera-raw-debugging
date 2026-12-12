@@ -462,7 +462,7 @@ class DevelopActivity : Activity() {
     }
 
     private fun autoAll() {
-        applyValues(emptyMap())
+        applyValues(if (source?.camResp != null) mapOf("style" to 4f) else emptyMap())
         spPreset.setSelection(0)
         toast("Eksposur otomatis dan pengaturan bawaan diterapkan")
     }
@@ -508,10 +508,14 @@ class DevelopActivity : Activity() {
                 previewCam = cam
                 autoEv = ae
                 srcLong = max(src.cam16.cols(), src.cam16.rows())
+                val yuvLook = src.camResp != null
                 runOnUiThread {
                     zoom = 1f
                     zcx = 0.5f
                     zcy = 0.5f
+                    // file hasil merge YUV: pakai gaya "Kurva kamera"; file lain: kembali ke gaya bawaan bila gaya itu terpilih
+                    if (yuvLook) applyValues(mapOf("style" to 4f))
+                    else if (synchronized(values) { values["style"] } == 4f) applyValues(emptyMap())
                 }
                 oldCam?.release()
                 oldSrc?.cam16?.release()
