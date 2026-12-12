@@ -82,7 +82,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.17"
+        const val APP_VERSION = "v0.17.1"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }

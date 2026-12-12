@@ -1,8 +1,12 @@
 package com.debug.camerarawdebug
 
 import android.media.Image
+import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Scalar
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import org.opencv.photo.Photo
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -12,7 +16,7 @@ import kotlin.math.min
 
 /**
  * Merge bracket jalur YUV (v0.17): untuk HP tanpa RAW (mis. Sony XZ2) atau bila RAW tidak dipakai.
- * Alur: YUV_420_888 -> RGB 8-bit (BT.601 full-range) -> alignment MTB (geser saja) -> kurva respons kamera
+ * Alur: YUV_420_888 -> RGB 8-bit (BT.601 full-range) -> alignment ECC affine (sama seperti merge RAW) -> kurva respons kamera
  * diperkirakan dari rasio eksposur (Debevec, OpenCV photo) -> radiance HDR -> DNG LinearRaw 16-bit.
  * Data keluaran dianggap sRGB linear: ColorMatrix1 = XYZ->sRGB, AsShotNeutral = 1,1,1, jadi editor dan Lightroom
  * membacanya tanpa koreksi warna tambahan. Kualitas dibatasi oleh 8-bit + pemrosesan ISP HP (derau, ketajaman).
@@ -46,6 +50,29 @@ object YuvHdrMerger {
         return b
     }
 
+    /** Fitur alignment dari RGB 8-bit: kanal G setengah resolusi, dilinearkan kasar (gamma 2,2), dinormalkan eksposur. */
+    private fun features8(rgb8: Mat, expRatio: Double): Mat {
+        val g = Mat()
+        Core.extractChannel(rgb8, g, 1)
+        val half = Mat()
+        Imgproc.resize(g, half, Size((rgb8.cols() / 2).toDouble(), (rgb8.rows() / 2).toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        g.release()
+        val f1 = Mat()
+        half.convertTo(f1, CvType.CV_32F, 1.0 / 255.0, 0.0)
+        half.release()
+        val f2 = Mat()
+        Core.pow(f1, 2.2, f2)
+        f1.release()
+        val sc = Mat()
+        f2.convertTo(sc, CvType.CV_32F, 1000.0 / expRatio, 0.0)
+        f2.release()
+        Imgproc.GaussianBlur(sc, sc, Size(0.0, 0.0), 1.0)
+        Core.max(sc, Scalar(0.0), sc)
+        Core.add(sc, Scalar(4.0), sc)
+        Core.sqrt(sc, sc)
+        return sc
+    }
+
     /** frames[0] harus frame tengah (acuan alignment). orientation = nilai EXIF 1..8. */
     fun merge(
         frames: List<Frame>,
@@ -69,7 +96,7 @@ object YuvHdrMerger {
 
         val src = ArrayList<Mat>()
         val aligned = ArrayList<Mat>()
-        val times = Mat(n, 1, CvType.CV_32FC1)
+        var times = Mat()
         val resp = Mat()
         val hdr = Mat()
         try {
@@ -78,16 +105,43 @@ object YuvHdrMerger {
                 m.put(0, 0, f.rgb)
                 src.add(m)
             }
-            log("alignment MTB (geser saja) terhadap frame 1")
-            Photo.createAlignMTB().process(src, aligned)
-            for (m in src) m.release()
-            src.clear()
-            if (aligned.size != n) return BracketMerger.Result(false, "Alignment menghasilkan ${aligned.size} gambar, seharusnya $n")
-            val w = aligned[0].cols()
-            val h = aligned[0].rows()
-            log("ukuran setelah alignment: ${w}x$h")
+            log("alignment ECC affine terhadap frame 1")
+            val usedEff = ArrayList<Float>()
+            aligned.add(src[0])
+            usedEff.add(eff[0].toFloat())
+            val refFeat = features8(src[0], 1.0)
+            for (k in 1 until n) {
+                val cur = features8(src[k], eff[k] / eff[0])
+                val warp = BracketMerger.alignWarp(refFeat, cur)
+                cur.release()
+                if (warp == null) {
+                    log("frame ${k + 1}: alignment ECC gagal, frame dilewati")
+                    src[k].release()
+                    continue
+                }
+                val tx = FloatArray(1)
+                val ty = FloatArray(1)
+                warp.get(0, 2, tx)
+                warp.get(1, 2, ty)
+                log("frame ${k + 1}: geser (${String.format("%.2f", tx[0])}, ${String.format("%.2f", ty[0])}) px")
+                val warped = Mat()
+                Imgproc.warpAffine(src[k], warped, warp, Size(w0.toDouble(), h0.toDouble()),
+                    Imgproc.INTER_LINEAR + Imgproc.WARP_INVERSE_MAP, Core.BORDER_REFLECT)
+                warp.release()
+                src[k].release()
+                aligned.add(warped)
+                usedEff.add(eff[k].toFloat())
+            }
+            refFeat.release()
+            src.clear()   // src[0] kini dimiliki daftar aligned
+            if (aligned.size < 2) return BracketMerger.Result(false, "Hanya ${aligned.size} frame lolos alignment; merge dibatalkan")
+            val w = w0
+            val h = h0
+            val nUsed = aligned.size
 
-            times.put(0, 0, FloatArray(n) { eff[it].toFloat() })
+            times.release()
+            times = Mat(nUsed, 1, CvType.CV_32FC1)
+            times.put(0, 0, FloatArray(nUsed) { usedEff[it] })
             log("memperkirakan kurva respons kamera (Debevec)")
             Photo.createCalibrateDebevec().process(aligned, resp, times)
             val rv = FloatArray(3)
@@ -175,7 +229,7 @@ object YuvHdrMerger {
                 y0 += rows
             }
             os.flush()
-            return BracketMerger.Result(true, "OK: $n frame YUV digabung (${w}x$h)")
+            return BracketMerger.Result(true, "OK: $nUsed/$n frame YUV digabung (${w}x$h)")
         } finally {
             for (m in src) try { m.release() } catch (_: Throwable) {}
             for (m in aligned) try { m.release() } catch (_: Throwable) {}

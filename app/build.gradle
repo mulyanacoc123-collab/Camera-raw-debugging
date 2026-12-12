@@ -15,8 +15,8 @@ android {
         ndk {
             abiFilters 'arm64-v8a'   // OnePlus 8 dan Sony XZ2 sama-sama arm64; menjaga ukuran APK (OpenCV)
         }
-        versionCode 20
-        versionName "0.17"
+        versionCode 21
+        versionName "0.17.1"
     }
 
     // v0.16.3: kunci debug tetap (app/debug.keystore) supaya setiap build bertanda tangan sama

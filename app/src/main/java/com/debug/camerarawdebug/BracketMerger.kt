@@ -145,7 +145,7 @@ object BracketMerger {
      * ECC affine bertingkat (1/8, 1/4, 1/2 resolusi penuh). Hasil: matriks 2x3 dalam koordinat RESOLUSI PENUH
      * (terjemahan dikali 2 dari koordinat 1/2-resolusi), atau null bila ECC gagal.
      */
-    private fun alignWarp(refFeat: Mat, curFeat: Mat): Mat? {
+    internal fun alignWarp(refFeat: Mat, curFeat: Mat): Mat? {
         val warp = Mat.eye(2, 3, CvType.CV_32F)
         val levels = doubleArrayOf(0.25, 0.5, 1.0)   // relatif terhadap fitur setengah-resolusi
         for (i in levels.indices) {
