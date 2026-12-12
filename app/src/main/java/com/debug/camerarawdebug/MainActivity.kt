@@ -82,7 +82,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.16.3"
+        const val APP_VERSION = "v0.17"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -1821,6 +1821,8 @@ class MainActivity : Activity() {
             req.set(CaptureRequest.LENS_FOCUS_DISTANCE, p.focusDiopter)
         }
         req.set(CaptureRequest.CONTROL_AWB_MODE, p.awbMode)
+        // bracket YUV: keseimbangan putih ikut tertanam di tiap frame, jadi dikunci agar warna antar frame sama
+        if (yuvBracket && bracketRunning) req.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         if (p.nrOff && ranges.nrOffOk) req.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
         else if (ranges.nrOnMode >= 0) req.set(CaptureRequest.NOISE_REDUCTION_MODE, ranges.nrOnMode)
         if (p.edgeOff && ranges.edgeOffOk) req.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
@@ -1959,6 +1961,17 @@ class MainActivity : Activity() {
             workExecutor.execute {
                 try {
                     val name: String
+                    if (fmt == ImageFormat.YUV_420_888 && bracketFrame && yuvBracket) {
+                        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                        val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                        val yf = YuvHdrMerger.toFrame(image, expNs, iso)
+                        val cnt = synchronized(yuvFrames) {
+                            yuvFrames.add(yf)
+                            yuvFrames.size
+                        }
+                        log("Frame YUV $cnt dikonversi ke RGB 8-bit: ${yf.w}x${yf.h}, ISO $iso, ${fmtShutter(expNs)} (disimpan di memori untuk merge; file per frame tidak ditulis)")
+                        return@execute
+                    }
                     if (fmt == ImageFormat.RAW10) {
                         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
                         val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
@@ -2061,6 +2074,12 @@ class MainActivity : Activity() {
     private var lastBracketStamp = ""
     private var lastBracketTag = ""
     private var lastBracketCalib = false
+
+    // ---- Merge jalur YUV (v0.17): HP tanpa RAW, mis. Sony XZ2 ----
+    private val yuvFrames = ArrayList<YuvHdrMerger.Frame>()
+    @Volatile private var yuvBracket = false
+    private var lastBracketYuv = false
+    private var lastBracketExif = 6
 
     private val bracketSettleTimeout = Runnable { bracketShoot("batas waktu AE") }
     private val bracketFrameTimeout = Runnable { bracketEnd("frame tidak selesai dalam batas waktu") }
@@ -2286,8 +2305,13 @@ class MainActivity : Activity() {
             log("Bracket: kamera/sesi belum siap")
             return
         }
-        if (proSave != ProSave.RAW_DNG || selectedFormat != ImageFormat.RAW10) {
-            toastLong("Bracket butuh format simpan RAW DNG")
+        val yuvMode = selectedFormat == ImageFormat.YUV_420_888
+        if (!yuvMode && (proSave != ProSave.RAW_DNG || selectedFormat != ImageFormat.RAW10)) {
+            toastLong("Bracket butuh format simpan RAW DNG, atau PNG/YUV untuk HP tanpa RAW")
+            return
+        }
+        if (yuvMode && !cvReady) {
+            toastLong("Bracket YUV butuh OpenCV, tetapi OpenCV tidak termuat")
             return
         }
         if (previewSurface == null) {
@@ -2326,6 +2350,10 @@ class MainActivity : Activity() {
         bracketIdx = 0
         bracketRecs.clear()
         synchronized(bracketFrames) { bracketFrames.clear() }
+        synchronized(yuvFrames) { yuvFrames.clear() }
+        yuvBracket = yuvMode
+        lastBracketYuv = yuvMode
+        lastBracketExif = exifOrientationOf(candidates[selectedIndex].chars)
         bracketRemaining = 0
         bracketStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         lastBracketStamp = bracketStamp
@@ -2484,7 +2512,7 @@ class MainActivity : Activity() {
         log(sb.toString().trimEnd())
         saveLogToDownloads()
         if (reason == null) {
-            toastLong(if (brKeepFrames || !cvReady) "Bracket selesai: ${bracketRecs.size} DNG tersimpan" else "Bracket selesai: ${bracketRecs.size} frame diambil")
+            toastLong(if (lastBracketYuv) "Bracket YUV selesai: ${bracketRecs.size} frame diambil" else if (brKeepFrames || !cvReady) "Bracket selesai: ${bracketRecs.size} DNG tersimpan" else "Bracket selesai: ${bracketRecs.size} frame diambil")
         } else {
             toastLong("Bracket dibatalkan: $reason")
         }
@@ -2499,6 +2527,10 @@ class MainActivity : Activity() {
         }
         if (!cvReady) {
             toastLong("OpenCV tidak termuat; merge tidak tersedia")
+            return
+        }
+        if (lastBracketYuv) {
+            startYuvMerge(auto)
             return
         }
         val frames = synchronized(bracketFrames) { ArrayList(bracketFrames) }
@@ -2545,6 +2577,54 @@ class MainActivity : Activity() {
                 saveLogToDownloads()
             }
         }, "bracket-merge").start()
+    }
+
+    /** Merge bracket jalur YUV (frame di memori, indeks 0 = frame tengah) menjadi DNG linear 16-bit. */
+    private fun startYuvMerge(auto: Boolean) {
+        val frames = synchronized(yuvFrames) { ArrayList(yuvFrames) }
+        if (frames.size < 2) {
+            toastLong("Belum ada bracket YUV untuk digabung (minimal 2 frame di memori)")
+            return
+        }
+        mergeRunning = true
+        setBracketButtons(false)
+        val stamp = lastBracketStamp
+        val tag = lastBracketTag
+        val orient = lastBracketExif
+        Thread({
+            val t0 = System.currentTimeMillis()
+            try {
+                val name = "PRO_${APP_VERSION}_${stamp}_cam${tag}_YUVMERGE_${frames.size}f.dng"
+                log("=== MERGE YUV ${if (auto) "otomatis" else "manual"} mulai: ${frames.size} frame -> $name ===")
+                var res: BracketMerger.Result? = null
+                val uri = saveToDownloads(name, "image/x-adobe-dng") { os ->
+                    res = YuvHdrMerger.merge(
+                        frames, orient, Build.MANUFACTURER, Build.MODEL,
+                        "CameraRawDebug $APP_VERSION YUV merge ${frames.size}f", os
+                    ) { msg -> log("  merge: $msg") }
+                }
+                val r = res
+                val sec = (System.currentTimeMillis() - t0) / 1000.0
+                if (r != null && r.ok) {
+                    DevelopSession.lastMergeUri = uri
+                    log("=== MERGE YUV selesai (${f1(sec)} s): $OUT_DIR$name ($uri) | ${r.message} ===")
+                    toastLong("Merge YUV selesai (${f1(sec)} s): $name")
+                    playSavedSound(true)
+                } else {
+                    log("=== MERGE YUV gagal: ${r?.message ?: "tanpa hasil"} ===")
+                    toastLong("Merge YUV gagal: ${r?.message ?: "tanpa hasil"}")
+                    playSavedSound(false)
+                }
+            } catch (t: Throwable) {
+                logE("merge YUV", t)
+                toastLong("Merge YUV gagal: ${t.javaClass.simpleName}. Lihat log")
+                playSavedSound(false)
+            } finally {
+                mergeRunning = false
+                setBracketButtons(true)
+                saveLogToDownloads()
+            }
+        }, "bracket-merge-yuv").start()
     }
 
     // =====================================================================
