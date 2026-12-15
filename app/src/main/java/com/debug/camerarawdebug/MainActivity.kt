@@ -82,7 +82,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.17.2"
+        const val APP_VERSION = "v0.17.4"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -685,7 +685,7 @@ class MainActivity : Activity() {
             }
 
             val cfg = SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR, outputs, executor,
+                sessionOpMode, outputs, executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         if (cameraDevice !== device) { // kamera sudah ditutup/diganti saat sesi ini siap
@@ -707,6 +707,7 @@ class MainActivity : Activity() {
                         log("Sesi ditutup")
                     }
                 })
+            log("Membuat sesi dengan operating mode $sessionOpMode (0x${Integer.toHexString(sessionOpMode)})")
             device.createCaptureSession(cfg)
         } catch (e: CameraAccessException) {
             logE("createSession CameraAccessException reason=${e.reason}", e)
@@ -1436,6 +1437,13 @@ class MainActivity : Activity() {
     private var chosenSize: Size? = null
     private var sizeOptions: List<Size> = emptyList()
     private lateinit var spSize: Spinner
+
+    // ---- v0.17.4: mode operasi sesi vendor (operating mode), mengikuti kunci opmode di konfigurasi GCam ----
+    // 0 = normal. Nilai lain dari XML GCam pengguna: 40971 (0xA00B), 262144 (0x40000), 40976 (0xA010), 61444 (0xF004).
+    private val opModes = intArrayOf(0, 40971, 262144, 40976, 61444)
+    private var opModeIdx = 0
+    private val sessionOpMode: Int get() = opModes[opModeIdx]
+    private lateinit var btnOpMode: Button
     private lateinit var btnSize: Button
 
     private fun areaOf(sz: Size): Long = sz.width.toLong() * sz.height
@@ -1470,6 +1478,16 @@ class MainActivity : Activity() {
         val i = all.indexOf(eff)
         if (i >= 0) spSize.setSelection(i)
         btnSize.text = if (eff != null) "${eff.width}x${eff.height}" else "Ukuran"
+    }
+
+    private fun opModeLabel(): String =
+        String.format(Locale.US, "Mode sesi: %d (0x%X)  | ketuk untuk ganti (kamera dibuka ulang)", sessionOpMode, sessionOpMode)
+
+    private fun cycleOpMode() {
+        opModeIdx = (opModeIdx + 1) % opModes.size
+        btnOpMode.text = opModeLabel()
+        log("Mode sesi vendor -> ${sessionOpMode} (0x${Integer.toHexString(sessionOpMode)})")
+        openSelectedCamera()
     }
 
     private fun cycleSize() {
@@ -1616,6 +1634,12 @@ class MainActivity : Activity() {
         spSize = findViewById(R.id.spSize)
         btnSize = findViewById(R.id.btnSize)
         btnSize.setOnClickListener { cycleSize() }
+        btnOpMode = Button(this)
+        btnOpMode.isAllCaps = false
+        btnOpMode.textSize = 12f
+        btnOpMode.text = opModeLabel()
+        btnOpMode.setOnClickListener { cycleOpMode() }
+        proPanel.addView(btnOpMode, 1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         spSize.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (bindingPro) return
@@ -1954,7 +1978,8 @@ class MainActivity : Activity() {
         for ((i, pl) in image.planes.withIndex()) {
             sb.append("  plane$i rowStride=${pl.rowStride} pixelStride=${pl.pixelStride} size=${pl.buffer.capacity()}\n")
         }
-        sb.append("  ISO=${result.get(CaptureResult.SENSOR_SENSITIVITY)} exposure(ns)=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)}")
+        sb.append("  ISO=${result.get(CaptureResult.SENSOR_SENSITIVITY)} exposure(ns)=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)}\n")
+        sb.append("  SCALER_CROP_REGION=${result.get(CaptureResult.SCALER_CROP_REGION)} operating mode sesi=$sessionOpMode")
         log(sb.toString())
         runOnUiThread { Toast.makeText(this, "Memproses & menyimpan...", Toast.LENGTH_SHORT).show() }
         try {

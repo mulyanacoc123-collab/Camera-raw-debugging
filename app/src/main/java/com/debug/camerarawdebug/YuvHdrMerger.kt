@@ -11,7 +11,9 @@ import org.opencv.photo.Photo
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -144,6 +146,29 @@ object YuvHdrMerger {
             times.put(0, 0, FloatArray(nUsed) { usedEff[it] })
             log("memperkirakan kurva respons kamera (Debevec)")
             Photo.createCalibrateDebevec().process(aligned, resp, times)
+            // v0.17.3: samakan kurva respons R, G, B (rata-rata geometrik). Kurva per kanal hasil estimasi berbeda beberapa persen,
+            // sehingga piksel netral mendapat radiance berbeda per kanal (kemerahan di midtone terang, kebiruan di bayangan).
+            val rf = FloatArray(256 * 3)
+            resp.get(0, 0, rf)
+            var spread = 0.0
+            for (v in 0..255) {
+                var s = 0.0
+                var mn = Double.MAX_VALUE
+                var mx = 0.0
+                for (c in 0 until 3) {
+                    val x = max(rf[3 * v + c].toDouble(), 1e-6)
+                    s += ln(x)
+                    if (x < mn) mn = x
+                    if (x > mx) mx = x
+                }
+                if (mx / mn - 1.0 > spread) spread = mx / mn - 1.0
+                val gm = exp(s / 3.0).toFloat()
+                rf[3 * v] = gm
+                rf[3 * v + 1] = gm
+                rf[3 * v + 2] = gm
+            }
+            resp.put(0, 0, rf)
+            log("kurva respons disamakan untuk R/G/B (selisih terbesar antar kanal sebelumnya ${String.format("%.1f", spread * 100)}%)")
             val rv = FloatArray(3)
             val sb = StringBuilder("respons (radiance relatif R/G/B):")
             for (v in intArrayOf(16, 64, 128, 192, 240)) {
