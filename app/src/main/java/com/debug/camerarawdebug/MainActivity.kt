@@ -82,7 +82,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG = "CamRawDebug"
-        const val APP_VERSION = "v0.17.4"
+        const val APP_VERSION = "v0.17.5"
         const val REQ_CAMERA = 100
         const val OUT_DIR = "Download/CameraRawDebug/"
     }
@@ -344,6 +344,7 @@ class MainActivity : Activity() {
         debugPanel.layoutParams.height = (screenH * 0.55f).toInt()
         proPanel.layoutParams.height = (screenH * 0.50f).toInt()
 
+        initOpMode()
         bindProControls()
         applyModeVisibility()
         rootView.post { updateViewfinderLayout() }
@@ -699,8 +700,18 @@ class MainActivity : Activity() {
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        log("ERROR: onConfigureFailed. Kombinasi stream RAW+preview ditolak driver. " +
+                        log("ERROR: onConfigureFailed (operating mode $sessionOpMode). Kombinasi stream RAW+preview ditolak driver. " +
                                 "Coba tombol Preview: OFF atau kamera lain.")
+                        if (sessionOpMode != 0 && cameraDevice === device) {
+                            // mode vendor ditolak (mis. kamera lain atau HP lain): kembali ke mode normal 0
+                            log("Mode sesi $sessionOpMode ditolak; kembali ke 0 dan membuka ulang kamera")
+                            opModeIdx = 0
+                            saveOpMode()
+                            runOnUiThread {
+                                btnOpMode.text = opModeLabel()
+                                openSelectedCamera()
+                            }
+                        }
                     }
 
                     override fun onClosed(session: CameraCaptureSession) {
@@ -1441,8 +1452,22 @@ class MainActivity : Activity() {
     // ---- v0.17.4: mode operasi sesi vendor (operating mode), mengikuti kunci opmode di konfigurasi GCam ----
     // 0 = normal. Nilai lain dari XML GCam pengguna: 40971 (0xA00B), 262144 (0x40000), 40976 (0xA010), 61444 (0xF004).
     private val opModes = intArrayOf(0, 40971, 262144, 40976, 61444)
-    private var opModeIdx = 0
-    private val sessionOpMode: Int get() = opModes[opModeIdx]
+    // Terbukti di OnePlus 8 (id=0): hanya 40971 (0xA00B) memberi RAW10 penuh 4656x3496 (bidang pandang lebar, buffer 100% terisi);
+    // mode 0, 262144, 40976, 61444 memberi potongan 3200x2400 di dalam buffer 4656x3496.
+    private var opModeIdx = -1
+    private val sessionOpMode: Int get() = opModes[opModeIdx.coerceIn(0, opModes.size - 1)]
+
+    private fun initOpMode() {
+        val sp = getSharedPreferences("camera_raw_debug", MODE_PRIVATE)
+        val saved = sp.getInt("opmode", Int.MIN_VALUE)
+        val idx = if (saved != Int.MIN_VALUE) opModes.indexOf(saved)
+                  else if (Build.MANUFACTURER.equals("OnePlus", ignoreCase = true)) opModes.indexOf(40971) else 0
+        opModeIdx = if (idx >= 0) idx else 0
+    }
+
+    private fun saveOpMode() {
+        getSharedPreferences("camera_raw_debug", MODE_PRIVATE).edit().putInt("opmode", sessionOpMode).apply()
+    }
     private lateinit var btnOpMode: Button
     private lateinit var btnSize: Button
 
@@ -1485,6 +1510,7 @@ class MainActivity : Activity() {
 
     private fun cycleOpMode() {
         opModeIdx = (opModeIdx + 1) % opModes.size
+        saveOpMode()
         btnOpMode.text = opModeLabel()
         log("Mode sesi vendor -> ${sessionOpMode} (0x${Integer.toHexString(sessionOpMode)})")
         openSelectedCamera()
